@@ -19,7 +19,7 @@ SNAPSHOT = json.loads((FIXTURES / "hexagon_accessibility.json").read_text(encodi
 
 
 def test_every_db_type_has_exactly_one_supported_name_and_language():
-    assert len(CATALOG) == 25
+    assert len(CATALOG) == 28
     assert set(TYPE_NAMES) == {row["type"] for row in CATALOG}
     assert set(TYPE_NAMES.values()) == set(TYPE_LANGUAGE)
     assert len(set(TYPE_NAMES.values())) == len(TYPE_NAMES)
@@ -27,7 +27,7 @@ def test_every_db_type_has_exactly_one_supported_name_and_language():
     assert TYPE_NAMES["bank_atm"] == "Банки та банкомати"
     assert "atm" not in TYPE_NAMES
     assert "swimming_pool" not in TYPE_NAMES
-    assert "entertainment" not in TYPE_NAMES
+    assert TYPE_NAMES["entertainment"] == "Розваги"
 
 
 @pytest.mark.parametrize("row", CATALOG, ids=lambda row: row["type"])
@@ -60,11 +60,11 @@ def test_missing_or_invalid_db_radius_is_not_replaced_with_guessed_value(radius)
 
 def test_live_snapshot_generates_all_eight_categories_without_fallback_names():
     payloads = prepare_category_data(SNAPSHOT["hexagon"], SNAPSHOT["types_data"], {})
-    expected_counts = {"daily": 5, "enjoyment": 4, "food": 6, "health": 3,
+    expected_counts = {"daily": 5, "enjoyment": 7, "food": 6, "health": 3,
                        "mobility": 1, "security": 1, "sport": 3, "study": 2}
     assert {category: len(p["types_data"]) for category, p in payloads.items()} == expected_counts
     for payload in payloads.values():
-        text = explain_category(payload, max_types=25)["explanation"]
+        text = explain_category(payload, max_types=28)["explanation"]
         assert "об’єкт типу" not in text
         assert 2 <= text.count(".") <= 3
 
