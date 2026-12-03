@@ -157,7 +157,7 @@ def test_detail_endpoint_returns_only_explanation_and_stored_rating(api, monkeyp
     assert "radius_of_influence_2" not in sql
     assert "radius_of_influence_1 AS r1" in sql
     assert "COALESCE" not in sql
-    assert "count(*) FILTER" in sql
+    assert "count(DISTINCT d.entity_key) FILTER" in sql
     assert "min(d.distance_m)" in sql
 
 

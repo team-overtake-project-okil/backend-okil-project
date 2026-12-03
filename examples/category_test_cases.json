@@ -153,6 +153,24 @@
         "num_objects_in_radius": 0,
         "closest_radius_m": 150.0,
         "nearest_point_dist_m": 387.0844429555118
+      },
+      {
+        "type_name": "Парки",
+        "num_objects_in_radius": 4,
+        "closest_radius_m": 300.0,
+        "nearest_point_dist_m": 210.5
+      },
+      {
+        "type_name": "Театри",
+        "num_objects_in_radius": 2,
+        "closest_radius_m": 600.0,
+        "nearest_point_dist_m": 350.0
+      },
+      {
+        "type_name": "Розваги",
+        "num_objects_in_radius": 5,
+        "closest_radius_m": 600.0,
+        "nearest_point_dist_m": 195.2
       }
     ]
   },

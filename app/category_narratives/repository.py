@@ -24,7 +24,10 @@ async def fetch_type_accessibility(db, h3_id):
         ), objects AS (
             SELECT type, geom,
                    CASE
-                       WHEN type = 'park' THEN COALESCE(NULLIF(trim(name), ''), id::text)
+                       WHEN type = 'park' THEN CASE
+                           WHEN name IS NOT NULL AND trim(name) <> '' THEN trim(name)
+                           ELSE id::text
+                       END
                        ELSE id::text
                    END AS entity_key
             FROM points WHERE type <> 'gtfs_stop'
