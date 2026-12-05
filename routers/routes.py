@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_async_db
 from app.models import Route
 from app.route_geojson import build_hex_routes_geojson, build_hex_stops_geojson, hex_boundary_to_wkt
+from app.route_segments import ORDERED_ROUTE_SEGMENTS
 from app.schemas import RouteResponse
 
 router = APIRouter(prefix="/routes", tags=["routes"])
@@ -22,12 +23,11 @@ ROUTES_IN_HEX_SQL = text("""
 """)
 
 # Лінії цих маршрутів: сегменти по shape, у порядку проходження маршруту.
-SEGMENTS_SQL = text("""
-    SELECT l.route_id, l.sequence_order, ST_AsGeoJSON(sg.geom, 6) AS geojson
-    FROM route_segment_links l
-    JOIN route_segments sg ON sg.id = l.segment_id
-    WHERE l.route_id = ANY(:route_ids)
-    ORDER BY l.route_id, l.sequence_order
+SEGMENTS_SQL = text(f"""
+    SELECT route_id, sequence_order, ST_AsGeoJSON(geom::geometry, 6) AS geojson
+    FROM ({ORDERED_ROUTE_SEGMENTS}) AS segments
+    WHERE route_id = ANY(:route_ids)
+    ORDER BY route_id, sequence_order
 """)
 
 # Запасний варіант для маршрутів без сегментів: зупинки по порядку.

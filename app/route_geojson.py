@@ -14,14 +14,33 @@ TRAVELTIME_TRANSIT_COLORS = (
     "#7C3AED",
     "#0891B2",
 )
-_ROUTE_NUMBER = re.compile(r"(?<![A-Z0-9])(\d{1,3}[A-Z]?)(?![A-Z0-9])", re.IGNORECASE)
+# EasyWay uses prefixes such as А, Т and Тр and a Cyrillic а suffix.
+_NUMBER_TOKEN = r"(?:[АAТT]|[ТT][Рr])?\s*(\d{1,3}[A-ZА]?)"
+_ROUTE_NUMBER = re.compile(r"(?<!\w)" + _NUMBER_TOKEN + r"(?!\w)", re.IGNORECASE)
 _TRANSIT_NUMBER_IN_DIRECTIONS = re.compile(
-    r"(?:bus|tram|trolleybus|minibus|marshrutka)\s+(\d{1,3}[A-Z]?)(?![A-Z0-9])",
+    r"\b(?:bus|tram|trolleybus|minibus|marshrutka)\s+(?:№\s*)?" + _NUMBER_TOKEN + r"(?!\w)",
     re.IGNORECASE,
 )
 
 
-def _short_route_number(part: dict) -> str | None:
+def transit_mode(part: dict) -> str:
+    mode = str(part.get("mode") or part.get("type") or "").lower()
+    if mode in {"walk", "walking", "pedestrian", "car"}:
+        return mode
+    line = str(part.get("line") or part.get("route_number") or "").strip().lower()
+    description = " ".join((mode, line, str(part.get("directions") or "").lower()))
+    if "trolley" in description or "тролейбус" in description or re.match(r"^(?:тр|tr)\s*\d", line):
+        return "trolleybus"
+    if any(word in description for word in ("tram", "трамвай", "light_rail", "light rail")) or re.match(r"^[тt]\s*\d", line):
+        return "tram"
+    return mode
+
+
+def route_number_key(number: str) -> str:
+    return number.upper().replace("А", "A").lstrip("0")
+
+
+def transit_route_number(part: dict) -> str | None:
     for key in ("line", "route_number", "route", "name"):
         value = part.get(key)
         if value is not None:
@@ -135,11 +154,11 @@ def build_traveltime_routes_geojson(routes: list[dict]) -> dict:
                 continue
 
             section_type = section.get("type", "unknown")
-            mode = section.get("mode") or section_type
+            mode = transit_mode(section) or section_type
             is_transit = route.get("transport_mode") == "bus" and mode not in {
                 "walk", "walking", "unknown", "pedestrian"
             }
-            route_number = _short_route_number(section) if is_transit else None
+            route_number = transit_route_number(section) if is_transit else None
 
             color = section.get("color")
             if not (

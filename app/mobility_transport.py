@@ -1,8 +1,10 @@
+from app.route_geojson import route_number_key, transit_route_number
+
 LVIV_CENTER = (49.8397, 24.0297)
 
 LVIV_VALID_TRANSIT_ROUTE_NUMBERS = {
     "tram": frozenset({"1", "2", "3", "4", "6", "7", "8", "9"}),
-    "trolleybus": frozenset({"22", "23", "24", "25", "27", "31", "32", "38"}),
+    "trolleybus": frozenset({"22", "23", "24", "25", "27", "30", "31", "32", "38"}),
     "minibus": frozenset({
         "12", "14", "15", "17", "21", "22", "25", "27", "31", "34",
         "41", "43", "45", "57",
@@ -15,6 +17,25 @@ LVIV_VALID_TRANSIT_ROUTE_NUMBERS = {
         "41", "43", "45", "57",
     }),
 }
+
+
+def allowed_gtfs_route_ids(routes: list[dict]) -> set[str]:
+    allowed = set()
+    for route in routes:
+        name = route.get("route_short_name", "").strip()
+        route_type = route.get("route_type")
+        if route_type == "0":
+            mode = "tram"
+        elif route_type == "11" or (route_type == "3" and name.casefold().startswith("тр")):
+            mode = "trolleybus"
+        elif route_type == "3":
+            mode = "bus"  # EasyWay also publishes minibuses as buses.
+        else:
+            continue
+        number = transit_route_number({"line": name})
+        if number and route_number_key(number) in LVIV_VALID_TRANSIT_ROUTE_NUMBERS[mode]:
+            allowed.add(route["route_id"])
+    return allowed
 
 
 def mobility_modes(transportation: str) -> list[str]:
