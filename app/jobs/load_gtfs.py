@@ -6,11 +6,12 @@ import zipfile
 from collections import defaultdict
 import h3
 
-from sqlalchemy import delete, select
+from sqlalchemy import Column, Integer, MetaData, delete, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.database import async_session_maker
 from app.jobs.validation import require_point_types
+from app.mobility_transport import allowed_gtfs_route_ids
 from app.models import HexTable, Route, Stop, StopRouteConnectable
 
 H3_RESOLUTION = 9
@@ -59,9 +60,25 @@ async def ensure_hexagons_exist(session, h3_ids: set[str]):
             "security": 0,
         })
 
+    target = HexTable.__table__
+    # Older databases require an explicit mobility value on insert.
+    needs_mobility = await session.scalar(text("""
+        SELECT EXISTS (
+            SELECT 1 FROM pg_attribute
+            WHERE attrelid = 'hex_table'::regclass AND attname = 'mobility'
+              AND NOT attisdropped AND attnotnull AND NOT atthasdef
+              AND attidentity = '' AND attgenerated = ''
+        )
+    """))
+    if needs_mobility:
+        target = target.to_metadata(MetaData())
+        target.append_column(Column("mobility", Integer))
+        for row in hexagons_to_insert:
+            row["mobility"] = 0
+
     for part in chunks(hexagons_to_insert):
         stmt = (
-            pg_insert(HexTable)
+            pg_insert(target)
             .values(part)
             .on_conflict_do_nothing(index_elements=["h3_id"])
         )
@@ -115,7 +132,11 @@ def parse_archive(zip_path: str) -> dict:
         for r in routes_data
     }
 
-    trip_info = {t["trip_id"]: (t["route_id"], t.get("direction_id") or "0") for t in trips_data}
+    allowed_ids = allowed_gtfs_route_ids(routes_data)
+    trip_info = {
+        t["trip_id"]: (t["route_id"], t.get("direction_id") or "0")
+        for t in trips_data if t["route_id"] in allowed_ids
+    }
     trip_stops = defaultdict(list)
     for st in stop_times_data:
         if st["trip_id"] in trip_info:
@@ -142,8 +163,9 @@ def parse_archive(zip_path: str) -> dict:
             "stop_external_ids": ids
         })
 
+    served = {sid for route in routes for sid in route["stop_external_ids"]}
     return {
-        "stops": valid_stops,
+        "stops": [stop for stop in valid_stops if stop["external_id"] in served],
         "routes": routes,
         "rejected_stops": rejected
     }

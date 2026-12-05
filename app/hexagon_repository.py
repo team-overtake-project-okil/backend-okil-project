@@ -1,3 +1,4 @@
+from geoalchemy2 import Geometry
 from sqlalchemy import String, cast, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +24,8 @@ async def fetch_hexagon(db, h3_id: str) -> dict | None:
     result = await db.execute(
         select(
             cast(HexTable.h3_id, String).label("h3_id"),
+            HexTable.geom.cast(Geometry).ST_Y().label("lat"),
+            HexTable.geom.cast(Geometry).ST_X().label("lon"),
             HexTable.health,
             HexTable.study,
             HexTable.daily,

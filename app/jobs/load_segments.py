@@ -19,6 +19,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.database import Base, async_session_maker, engine
+from app.mobility_transport import allowed_gtfs_route_ids
 from app.models import Route, RouteSegment, RouteSegmentGeometry, RouteSegmentLink, Stop
 
 SOURCE_NAME = "easyway"
@@ -66,16 +67,16 @@ def build_shape_lines(shapes_data, needed_ids):
     return lines
 
 
-def make_segment(p_start: Point, p_end: Point, line):
-    """Ділянка shape між двома зупинками; якщо не вийшло - пряма лінія."""
-    if line is not None:
-        d1 = line.project(p_start)
-        d2 = line.project(p_end)
-        if d2 > d1:
-            seg = substring(line, d1, d2)
-            if seg.geom_type == "LineString" and len(seg.coords) >= 2:
-                return seg
-    return LineString([(p_start.x, p_start.y), (p_end.x, p_end.y)])
+def stop_positions(line, points):
+    """Project stops along the shape in trip order, including return legs."""
+    previous = 0.0
+    for point in points:
+        position = line.project(point)
+        if position <= previous and previous < line.length:
+            remaining = substring(line, previous, line.length)
+            position = min(line.length, previous + remaining.project(point))
+        previous = max(previous, position)
+        yield previous
 
 
 def parse_archive(zip_path: str, known_stops: set, known_routes: set) -> dict:
@@ -86,6 +87,7 @@ def parse_archive(zip_path: str, known_stops: set, known_routes: set) -> dict:
     """
     with zipfile.ZipFile(zip_path, "r") as z:
         stops_data = read_csv_from_zip(z, "stops.txt")
+        allowed_ids = allowed_gtfs_route_ids(read_csv_from_zip(z, "routes.txt"))
         trips_data = read_csv_from_zip(z, "trips.txt")
         stop_times_data = read_csv_from_zip(z, "stop_times.txt")
         shapes_data = read_csv_from_zip(z, "shapes.txt", optional=True)
@@ -100,7 +102,7 @@ def parse_archive(zip_path: str, known_stops: set, known_routes: set) -> dict:
 
     trip_info = {
         t["trip_id"]: (t["route_id"], t.get("direction_id") or "0", t.get("shape_id") or None)
-        for t in trips_data
+        for t in trips_data if t["route_id"] in allowed_ids
     }
     trip_stops = defaultdict(list)
     for st in stop_times_data:
@@ -133,12 +135,16 @@ def parse_archive(zip_path: str, known_stops: set, known_routes: set) -> dict:
         ids = [sid for _, sid in sorted(trip_stops.get(tid, [])) if sid in stop_point]
         line = shape_lines.get(trip_info[tid][2])
 
+        positions = list(stop_positions(line, (stop_point[sid] for sid in ids))) if line is not None else []
+
         for i in range(len(ids) - 1):
             a, b = ids[i], ids[i + 1]
             if a == b:
                 continue
-            route_segment = make_segment(stop_point[a], stop_point[b], line)
-            if line is None:
+            if positions and positions[i + 1] > positions[i]:
+                route_segment = substring(line, positions[i], positions[i + 1])
+            else:
+                route_segment = LineString([stop_point[a], stop_point[b]])
                 straight_fallbacks += 1
             if (a, b) not in segments:
                 segments[(a, b)] = route_segment.wkt
@@ -258,7 +264,7 @@ async def main(
             for part in chunks(links_to_insert):
                 await session.execute(pg_insert(RouteSegmentLink).values(part))
 
-            await session.execute(delete(RouteSegmentGeometry))
+            await session.execute(delete(RouteSegmentGeometry).where(RouteSegmentGeometry.route_id.in_(source_routes)))
             for part in chunks(route_geometry_rows):
                 await session.execute(pg_insert(RouteSegmentGeometry).values(part))
 

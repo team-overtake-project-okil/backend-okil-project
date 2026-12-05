@@ -27,7 +27,7 @@ def _client(monkeypatch):
 def test_hexagon_list_returns_only_rating_and_includes_mobility(monkeypatch):
     client, _ = _client(monkeypatch)
     monkeypatch.setattr(hexagons, "fetch_hexagons", AsyncMock(return_value=[
-        {"h3_id": "hex-a", "health": 100, "study": 100, "daily": 100,
+        {"h3_id": "hex-a", "lat": 49.84, "lon": 24.03, "health": 100, "study": 100, "daily": 100,
          "sport": 100, "enjoyment": 100, "food": 100, "security": 100}
     ]))
     monkeypatch.setattr(hexagons, "get_mobility_scores", AsyncMock(return_value={"hex-a": 72.0}))
@@ -44,11 +44,12 @@ def test_detail_keeps_existing_fields_and_adds_routes_from_hex_center(monkeypatc
     client, db = _client(monkeypatch)
     result = Mock()
     result.mappings.return_value.first.return_value = {"lat": 49.84, "lon": 24.03}
+    result.mappings.return_value = [{"feature_id": 0, "geojson": '{"coordinates":[[24,49.8],[24.1,49.9]]}'}]
     db.execute.return_value = result
     monkeypatch.setattr(hexagons.settings, "TRAVELTIME_API_KEY", "test-key")
     monkeypatch.setattr(hexagons.settings, "TRAVELTIME_APP_ID", "test-app")
     hexagon = {
-        "h3_id": "hex-a", "health": 100, "study": 100, "daily": 100,
+        "h3_id": "hex-a", "lat": 49.84, "lon": 24.03, "health": 100, "study": 100, "daily": 100,
         "sport": 100, "enjoyment": 100, "food": 100, "security": 100,
     }
     monkeypatch.setattr(hexagons, "fetch_hexagon", AsyncMock(return_value=hexagon))
@@ -67,7 +68,7 @@ def test_detail_keeps_existing_fields_and_adds_routes_from_hex_center(monkeypatc
                 "type": "FeatureCollection",
                 "features": [{
                     "type": "Feature",
-                    "properties": {"transport_mode": "bus"},
+                    "properties": {"transport_mode": "bus", "route_number": "22"},
                     "geometry": {
                         "type": "LineString",
                         "coordinates": [[24.0, 49.8], [24.1, 49.9]],
@@ -139,7 +140,13 @@ def test_compare_scores_all_anchors_and_draws_selected_in_outline_colors(monkeyp
         dict.fromkeys(SYSTEM_WEIGHTS, 90) | {"h3_id": i, "lat": 49.8, "lon": 24.0}
         for i in reversed(ids)
     ]
-    db.execute.return_value = result
+    matched = Mock()
+    matched.mappings.return_value = [
+        {"feature_id": i, "geojson": '{"coordinates":[[24,49.8],[24.01,49.8]]}'} for i in range(2)
+    ]
+    facts = Mock()
+    facts.mappings.return_value.all.return_value = []
+    db.execute.side_effect = [result, matched, facts]
     for key in ("TRAVELTIME_API_KEY", "TRAVELTIME_APP_ID"):
         monkeypatch.setattr(hexagons.settings, key, "test")
     monkeypatch.setattr(hexagons.settings, "EXTERNAL_TRANSPORT_ENABLED", True)
@@ -150,7 +157,7 @@ def test_compare_scores_all_anchors_and_draws_selected_in_outline_colors(monkeyp
         return_value={category: {"explanation": None} for category in SYSTEM_WEIGHTS},
     ))
     route_lookup = AsyncMock(return_value={"routes": {"features": [{
-        "type": "Feature", "properties": {"line_style": "solid", "transport_mode": "bus"},
+        "type": "Feature", "properties": {"line_style": "solid", "transport_mode": "bus", "route_number": "22"},
         "geometry": {"type": "LineString", "coordinates": [[24, 49.8], [24.01, 49.8]]},
     }]}})
     monkeypatch.setattr(hexagons, "get_traveltime_routes", route_lookup)
@@ -162,6 +169,7 @@ def test_compare_scores_all_anchors_and_draws_selected_in_outline_colors(monkeyp
         "selected_anchor_index": 1,
     })
     assert response.status_code == 200, response.text
+    assert db.execute.await_count == 3
     items = response.json()
     assert [item["h3_id"] for item in items] == ids
     assert all(item["mobility_scores"] == [80, 45] for item in items)
