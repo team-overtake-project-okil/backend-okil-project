@@ -3,6 +3,25 @@
 import re
 from dataclasses import dataclass
 
+from app.category_narratives.config import CATEGORY_NAMES
+
+
+# Each offered question maps to the handler that can answer it.
+FOLLOW_UP_INTENTS = {
+    "Що таке OKIL?": "project_info",
+    "Які категорії оцінює OKIL?": "project_info",
+    **{
+        f"Які критерії оцінювання категорії «{name}» в OKIL?": "project_info"
+        for name in CATEGORY_NAMES.values()
+    },
+    "Як пріоритети категорій впливають на загальну оцінку в OKIL?": "project_info",
+    "Які місця є поблизу цієї ділянки?": "poi",
+    "Чи є аптеки поблизу цієї ділянки?": "poi",
+    "Які категорії мають найнижчі бали на цій ділянці?": "hex_score",
+    "Як пояснити загальну оцінку цієї ділянки?": "hex_score",
+    "Які маршрути проходять через зупинки поблизу цієї ділянки?": "transit_lines",
+    "Яких типів закладів бракує поблизу цієї ділянки?": "infrastructure_gaps",
+}
 
 GREETING = re.compile(
     r"(?:ку+|куку|ку-ку|привіт(?:ик)?|вітаю|здоров(?:енькі були|еньки|а)|"
@@ -17,6 +36,10 @@ RANK_EDIT = re.compile(rf"(?:(?:і|й|а|тепер|ще) )*(?:(\d{{1,3}})(?: ({
 PLACES = {"аптек": "аптеки", "парк": "парки", "школ": "школи", "магазин": "магазини", "кафе": "кафе"}
 PLACE = r"(?:аптек|парк|школ|магазин)\w*|кафе"
 PLACE_EDIT = re.compile(rf"(?:(?:і|й|а) )?(ще|також|замість (?:{PLACE})) ({PLACE})")
+ECOLOGY_CRITERIA = re.compile(
+    r"(?:які (?:саме )?(?:критерії екології|екологічні критерії)|чи є (?:окрема )?категорія екології)"
+    r"(?: [ву] (?:про[єе]кті )?(?:okil|окіл|околі))?"
+)
 RANK_PREFERENCE = re.compile(
     r"(.+?)[, ]+(лише|тільки|без|з пріоритетом|з акцентом на) "
     r"(здоров[’']?я|освіт[ауи]|безпек[ауи]|спорт[у]?|мобільн(?:ість|ості)|"
@@ -58,14 +81,26 @@ def resolve(question, history):
     normalized = words(question)
     previous = next((turn for turn in reversed(history) if not turn.get("social")), {})
     active = previous.get("activeQuestion", "")
+    offer_intent = ""
+    if question == previous.get("nextPrompt") and question in FOLLOW_UP_INTENTS:
+        return Resolution(question, intent=FOLLOW_UP_INTENTS[question])
     if CONFIRM.fullmatch(normalized):
         offer = previous.get("nextPrompt")
         if not offer:
             return Resolution(answer=NO_OFFER)
-        if previous.get("offerIntent"):
-            return Resolution(previous["offerQuestion"], intent=previous["offerIntent"])
-        question = offer
+        offer_intent = previous.get("offerIntent", "")
+        question = previous["offerQuestion"] if offer_intent else offer
         normalized = words(question)
+    if ECOLOGY_CRITERIA.fullmatch(normalized):
+        return Resolution(
+            question=question, intent="project_info",
+            answer=(
+                "В Околі немає окремої категорії «Екологія». "
+                "Якість повітря й рівень шуму не входять до індексу комфорту."
+            ),
+        )
+    if offer_intent:
+        return Resolution(question, intent=offer_intent)
     if previous.get("answer") == NEED_CELL and re.fullmatch(r"[0-9a-f]{15}|цей|ця|ось|тут", normalized):
         return Resolution(active, intent=previous["activeIntent"])
     if normalized in {"а цей", "а ця", "а тут"} and previous.get("activeIntent") in {
