@@ -223,7 +223,12 @@ async def get_hexagon(
             transport_available = False
 
     routes = {"type": "FeatureCollection", "features": []}
-    if transport_available and settings.TRAVELTIME_API_KEY and settings.TRAVELTIME_APP_ID:
+    if (
+        transport_available
+        and (anchors or weights.mobility > 0)
+        and settings.TRAVELTIME_API_KEY
+        and settings.TRAVELTIME_APP_ID
+    ):
         result = await db.execute(
             select(
                 HexTable.geom.cast(Geometry).ST_Y().label("lat"),
