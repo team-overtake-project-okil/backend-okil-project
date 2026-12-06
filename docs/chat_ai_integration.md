@@ -65,24 +65,27 @@ The event sequence remains `message.accepted`, `answer.status` with stage
 `error` event with `requestId`, `code` and readable `message`.
 
 1. `ChatSessionStore.begin` claims the session and supplies completed history.
-2. The upstream classifier selects supported question parts. Only those parts
-   are passed to `answer_intent`; unrelated parts are not forwarded to Groq.
+2. The upstream classifier selects supported parts of the current question for
+   `answer_intent`.
 3. Project questions use the upstream project's PostgreSQL context. POI and
    score questions additionally require a valid resolution-9 H3 ID.
-4. For H3, the adapter first checks the current question, then previous user
-   questions from newest to oldest. It never extracts context from AI answers.
-   Ambiguous or invalid explicit context is rejected rather than silently
-   falling back to another cell. Example:
+4. A hex can be identified by its H3 ID, the map selection or a name assigned
+   earlier in the chat. Comparisons with two resolved names or IDs use those two
+   cells. For questions about a single unnamed cell, the adapter can also reuse
+   the latest H3 supplied by the user. Example:
 
    ```json
    {"type":"message.send","requestId":"hex-1","text":"Які місця в 891e7689e8fffff?"}
    ```
 
    A later `Які тут місця?` can reuse that H3 from completed Redis history.
-5. `answer_intent` builds factual DB context and returns the upstream answer.
-6. Optional next-prompt generation enriches the answer within the remaining
-   reply budget. The answer and any valid suggestion are saved together before
-   `answer.completed` is sent.
+5. `answer_intent` builds factual DB context. When Groq generates an answer, it
+   receives all previous completed questions and answers in chronological order,
+   followed by the current question and its DB context. Score lookups and
+   comparisons use the submitted category weights and mobility settings.
+6. If the session has room for another question, optional next-prompt generation
+   enriches the answer within the remaining reply budget. The answer and any
+   valid suggestion are saved together before `answer.completed` is sent.
 
 The current UI prefixes text with the selected H3, displayed score and
 category scores. The adapter removes that specific header before classifying
@@ -90,10 +93,6 @@ the question and uses only the validated H3; factual scores are re-read from
 PostgreSQL, not trusted from client text. Explicit project FAQs and requests
 to explain a hex score receive narrow routing corrections for observed
 classifier confusion. Other parts continue through the upstream classifier.
-Custom user weights are not passed to answer_intent, so AI score context uses
-server defaults. Main-answer generation does not accept a general transcript:
-Redis preserves history, and the main-answer adapter reuses only supported H3
-context. Suggestion generation uses the limited context described below.
 
 ## Contextual next-prompts (#86)
 
@@ -137,7 +136,7 @@ specific cell or asking for places. The classifier model and supported intent
 types are unchanged.
 
 The optional step has a three-second timeout, further limited by whatever
-remains of the existing 30-second generation budget. A timeout, provider error,
+remains of the existing 90-second generation budget. A timeout, provider error,
 invalid JSON or rejected suggestion returns the ready main answer without the
 field. No extra retry or fallback model is used. Disconnect cancellation still
 propagates and releases the session claim.
@@ -163,18 +162,23 @@ unchanged.
 ## Errors and session guarantees
 
 - `ai_unavailable`: dependency, model or provider configuration cannot initialize.
-- `ai_failed`: provider/DB/classifier failure or malformed/empty answer.
+- `ai_failed`: provider, database or classifier failure, or a malformed answer.
+- `ai_rate_limited`: Groq's temporary quota was exhausted.
+- `ai_context_too_large`: the full request exceeded Groq's input budget.
+- `ai_output_limit`: Groq stopped while generating the reply.
 - `context_required`: POI/score question needs an explicit H3 ID.
 - `invalid_context`: invalid, ambiguous or non-resolution-9 H3 context.
+- `session_limit_reached`: the session already has 15 completed turns. Clearing
+  the chat lets the user start a fresh session.
 - Existing `reply_timeout`, `busy`, session, protocol and storage errors remain.
 
 Provider response bodies, credentials and SQL details are not sent to clients.
-Failure logs contain exception class names only. The socket stays open after
+Failure logs include safe error categories and HTTP status codes. The socket stays open after
 request errors. Failed/timed-out replies are not committed to history; the
 claim is released so the same request can be retried. Completed duplicate
-request IDs reuse the saved answer without another AI call. Disconnect still
-cancels the task. The 30-second timeout, 30-turn history and Redis TTL/locking
-implementation are unchanged.
+request IDs reuse the saved answer without another AI call, even at the session
+limit. Disconnect cancels the task. New sessions retain all 15 completed turns
+until they are cleared or expire.
 
 Before calling the AI service, chat probes its DB session with `SELECT 1`.
 If opening/probing the session fails with a SQLAlchemy `DBAPIError` marked

@@ -10,7 +10,7 @@ from redis.exceptions import WatchError
 
 from app.chat_protocol import SESSION_TOKEN_PATTERN
 
-MAX_HISTORY_TURNS = 30
+MAX_SESSION_TURNS = 15
 T = TypeVar("T")
 
 
@@ -18,11 +18,16 @@ class ChatTurn(TypedDict):
     requestId: str
     question: str
     answer: str
+    requestContext: NotRequired[str]
     nextPrompt: NotRequired[str]
     activeQuestion: NotRequired[str]
     activeIntent: NotRequired[str]
+    activeHexId: NotRequired[str]
+    hexAlias: NotRequired[str]
+    hexAliasId: NotRequired[str]
     offerQuestion: NotRequired[str]
     offerIntent: NotRequired[str]
+    offerHexId: NotRequired[str]
     social: NotRequired[bool]
 
 
@@ -31,6 +36,7 @@ class PendingReply(TypedDict):
     deadline: float
     requestId: NotRequired[str]
     question: NotRequired[str]
+    requestContext: NotRequired[str]
 
 
 class ChatSession(TypedDict):
@@ -115,24 +121,40 @@ class ChatSessionStore:
         raise ChatSessionError("busy", "The chat session is busy. Try again.")
 
     async def begin(
-        self, token: str, request_id: str, question: str, attempt: str, lease_seconds: int
+        self, token: str, request_id: str, question: str, attempt: str, lease_seconds: int,
+        *, request_context: str | None = None,
     ) -> tuple[list[ChatTurn], str | None]:
         def claim(session: ChatSession) -> tuple[list[ChatTurn], str | None]:
-            for turn in session["history"]:
+            history = session["history"]
+            for turn in history:
                 if turn["requestId"] == request_id:
-                    if turn["question"] != question:
-                        raise ChatSessionError("request_id_reused", "Use a new requestId for a new question.")
-                    return session["history"], turn["answer"]
+                    if turn["question"] != question or (
+                        "requestContext" in turn and turn["requestContext"] != request_context
+                    ):
+                        raise ChatSessionError("request_id_reused", "Use a new requestId when the question or map settings change.")
+                    return history, turn["answer"]
+
+            if len(history) >= MAX_SESSION_TURNS:
+                raise ChatSessionError(
+                    "session_limit_reached",
+                    f"Досягнуто ліміту в {MAX_SESSION_TURNS} запитів. Очистіть чат, щоб почати нову розмову.",
+                )
 
             now = time.time()
             pending = session["pending"]
             if pending and pending["deadline"] > now:
                 raise ChatSessionError("busy", "A reply is already being prepared.")
-            if pending and pending.get("requestId") == request_id and pending.get("question") != question:
-                raise ChatSessionError("request_id_reused", "Use a new requestId for a new question.")
-            session["pending"] = {"attempt": attempt, "deadline": now + lease_seconds,
-                                  "requestId": request_id, "question": question}
-            return session["history"], None
+            if pending and pending.get("requestId") == request_id and (
+                pending.get("question") != question
+                or ("requestContext" in pending and pending["requestContext"] != request_context)
+            ):
+                raise ChatSessionError("request_id_reused", "Use a new requestId when the question or map settings change.")
+            pending_reply: PendingReply = {"attempt": attempt, "deadline": now + lease_seconds,
+                                           "requestId": request_id, "question": question}
+            if request_context is not None:
+                pending_reply["requestContext"] = request_context
+            session["pending"] = pending_reply
+            return history, None
 
         return await self._update(token, claim)
 
@@ -141,7 +163,8 @@ class ChatSessionStore:
             pending = session["pending"]
             if not pending or pending["attempt"] != attempt or pending["deadline"] <= time.time():
                 raise ChatSessionError("request_interrupted", "This reply can no longer be saved.")
-            session["history"] = [*session["history"], turn][-MAX_HISTORY_TURNS:]
+            saved_turn = {**turn, "requestContext": pending["requestContext"]} if "requestContext" in pending else turn
+            session["history"].append(saved_turn)
             session["pending"] = None
 
         await self._update(token, save)

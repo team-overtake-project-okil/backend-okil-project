@@ -260,7 +260,7 @@ The completed event can also include a contextual follow-up question:
 
 `nextPrompt` is a plain string, omitted when no suitable suggestion is available.
 The backend generates it through the configured Groq model after the main
-answer, using at most 3 seconds of the remaining 30-second reply budget.
+answer, using at most 3 seconds of the remaining 90-second reply budget.
 Provider errors, invalid output and suggestion timeouts still deliver the main
 answer. Suggestions are checked against the chat's classifier and available H3
 context, so an unusable follow-up is omitted. General OKIL category/criteria
@@ -283,21 +283,23 @@ reply's deadline.
 
 It saves the completed turn
 before sending `answer.completed`. One reply can run per session at a time,
-including when two sockets share a token. The reply times out after 30 seconds
+including when two sockets share a token. The reply times out after 90 seconds
 and is cancelled when the socket disconnects. Only completed turns appear in
-history. The session stores up to 30 turns and expires after inactivity. Taking
-on a new question or saving a reply refreshes the expiry; opening a socket or
-restoring history alone does not.
+history. After 15 completed question-and-answer turns, the session returns
+`session_limit_reached` for any new question. Clear the chat to start a fresh
+session. Groq receives all previous completed turns when generating an answer.
+Taking on a new question or saving a reply refreshes the expiry; opening a
+socket or restoring history alone does not.
 
-Use a new `requestId` for each question. If the client retries the same ID and
-question while that turn remains in history, the backend returns the saved
-answer without `answer.status`. A different question with the same ID receives
-`request_id_reused`.
+Use a new `requestId` for each question or for changed map settings. A retry
+with the same ID, question and settings returns the saved answer without
+`answer.status`. Reusing the ID with a different question, weights or mobility
+settings returns `request_id_reused`.
 
 Errors have `type: "error"`, a `code`, a readable `message`, and `requestId` when
 a valid ID is available (`null` otherwise). Examples include `session_required`,
-`session_expired`, `invalid_message`, `message_too_long`, `busy`, `reply_timeout`,
-and `storage_unavailable`. The connection stays open after these errors.
+`session_expired`, `session_limit_reached`, `invalid_message`, `message_too_long`,
+`busy`, `reply_timeout`, and `storage_unavailable`. The connection stays open after these errors.
 Send a non-blank `requestId` of at most 64 characters and non-blank `text` of
 at most 4,000 characters. JSON messages are limited to 32 KiB. To reject oversized
 messages before they reach the application, run Uvicorn with

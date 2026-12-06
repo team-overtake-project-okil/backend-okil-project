@@ -22,11 +22,22 @@ def format_distance(distance: float) -> str:
     return f"{value.replace('.', ',')} км"
 
 
+# Older imports can still supply type codes outside the current catalogue.
+LEGACY_TYPE_LANGUAGE = {
+    "entertainment": (
+        "розважальний заклад", "розважальні заклади", "розважальних закладів",
+        "найближчий", "розважального закладу",
+    ),
+    "theater": ("театр", "театри", "театрів", "найближчий", "театру"),
+    "park": ("парк", "парки", "парків", "найближчий", "парку"),
+}
+
+
 def language_for(name: str) -> tuple[str, ...]:
-    return TYPE_LANGUAGE.get(name, (
+    return TYPE_LANGUAGE.get(name) or LEGACY_TYPE_LANGUAGE.get(name) or (
         f"об’єкт типу «{name}»", f"об’єкти типу «{name}»",
         f"об’єктів типу «{name}»", "найближчий", f"об’єкта «{name}»",
-    ))
+    )
 
 
 def counted_name(name: str, count: int) -> str:
