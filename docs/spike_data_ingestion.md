@@ -95,37 +95,43 @@ category, content і metadata відповідають колонкам ai_knowl
 Звичайний `--apply` підходить для додавання або оновлення частини записів.
 Для повного перевіреного знімка використовуй `--apply --replace-sources`.
 Режим заміни оновлює записи та прибирає ті, яких більше немає у знімку.
-Кожне джерело, присутнє у файлі, має бути представлене повністю. Джерела,
-відсутні у файлі, та інші документи бази зберігаються. Якщо JSONL містить
-невалідні рядки, заміна зупиняється до запису в БД.
+Перед заміною імпортер повторно завантажує кожне джерело з CKAN і порівнює
+всі нормалізовані записи з файлом. Якщо знімок неповний, містить змінені
+чи невалідні рядки, або CKAN недоступний, заміна зупиняється до підключення
+до БД. Якщо джерело оновилося після створення знімка, завантаж свіжий
+знімок через `--fetch` і перевір його. Джерела, відсутні у файлі, та інші
+документи бази зберігаються.
 
 ## Повторювана процедура
 
 З кореня бекенду в PowerShell:
 
     # 1. Завантажити джерела, перевірити рядки, зберегти snapshot та звіт.
-    python -m app.import_spike_data --fetch all --validate-only --snapshot data/spike/lviv_open_data.jsonl --report outputs/spike-source-validation.json
+    python -m app.import_spike_data --fetch all --validate-only --snapshot outputs/spike-current.jsonl --report outputs/spike-source-validation.json
 
     # 2. Перевірити збережений JSONL без API, embedding і БД.
-    python -m app.import_spike_data --input data/spike/lviv_open_data.jsonl --validate-only --report outputs/spike-import-validation.json
+    python -m app.import_spike_data --input outputs/spike-current.jsonl --validate-only --report outputs/spike-import-validation.json
 
     # 3. Створити embeddings як dry run. У БД нічого не записується.
-    python -m app.import_spike_data --input data/spike/lviv_open_data.jsonl --report outputs/spike-import-dry-run.json
+    python -m app.import_spike_data --input outputs/spike-current.jsonl --report outputs/spike-import-dry-run.json
 
     # 4. Після перевірки цілі DB_URL застосувати до тестової гілки БД.
-    python -m app.import_spike_data --input data/spike/lviv_open_data.jsonl --apply --report outputs/spike-import-applied.json
+    python -m app.import_spike_data --input outputs/spike-current.jsonl --apply --report outputs/spike-import-applied.json
 
     # Для оновлення повного знімка з видаленням застарілих записів:
-    python -m app.import_spike_data --input data/spike/lviv_open_data.jsonl --apply --replace-sources --report outputs/spike-import-replaced.json
+    python -m app.import_spike_data --input outputs/spike-current.jsonl --apply --replace-sources --report outputs/spike-import-replaced.json
 
     # 5. Read-only семантичний пошук; результат має source IDs, URL, ліцензію і дату.
     python -m app.search_ai_knowledge --query "Які культурні заклади мають пандус або інші засоби доступності?" --limit 5
 
 Для --fetch потрібна мережа, але не потрібні Cloudflare, Groq чи доступ до БД.
+Для --replace-sources також потрібен доступ до CKAN для перевірки повноти.
 Для dry run потрібні CLOUDFLARE_ACCOUNT_ID і CLOUDFLARE_API_TOKEN; для --apply
 додатково потрібен DB_URL із прямим доступом до цільової БД. Спочатку
 використовуй окрему тестову гілку БД. --apply дозволений тільки з нормалізованим
 знімком --input, щоб перед записом можна було перевірити diff та повний звіт.
+Файл `data/spike/lviv_open_data.jsonl` у репозиторії є історичним прикладом.
+Для заміни використовуй свіжий знімок, записаний у `outputs/spike-current.jsonl`.
 
 Повторний --apply використовує наявний транзакційний writer: зіставляє записи
 за document_id + chunk_id, оновлює змінені записи й не додає повторно

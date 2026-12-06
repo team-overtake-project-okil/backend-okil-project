@@ -24,6 +24,10 @@ from app.spike_data import (
     load_normalized_jsonl,
 )
 
+SOURCES_BY_DOCUMENT = {
+    f"lviv-open-data.{source.key}": source for source in SOURCE_DEFINITIONS.values()
+}
+
 
 def _write_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -40,18 +44,52 @@ def _summarize_rejections(rejected: list[dict]) -> dict[str, int]:
     return dict(sorted(Counter(item["reason"] for item in rejected).items()))
 
 
-def write_spike_records(
-    connection, records: list[dict], *, replace_sources: bool = False,
-) -> dict[str, int]:
-    """Write each source document atomically using the existing idempotent writer."""
+def _group_by_document(records: list[dict]) -> dict[str, list[dict]]:
     grouped: dict[str, list[dict]] = defaultdict(list)
     for record in records:
         grouped[record["metadata"]["document_id"]].append(record)
+    return grouped
+
+
+def _verify_complete_replacement(records: list[dict]) -> None:
+    submitted = _group_by_document(records)
+    if not submitted:
+        raise ValueError("Source replacement requires a nonempty snapshot.")
+
+    source_keys = []
+    for document_id in sorted(submitted):
+        source = SOURCES_BY_DOCUMENT.get(document_id)
+        if source is None:
+            raise ValueError(f"Cannot replace unrecognized spike source: {document_id}")
+        source_keys.append(source.key)
+
+    # Local counts can describe a truncated file. Compare every normalized row
+    # with an independent fetch from the configured source before opening the DB.
+    current_records, _ = fetch_and_parse(source_keys)
+    current = _group_by_document(current_records)
+
+    def chunk_id(record: dict) -> str:
+        return record["metadata"]["chunk_id"]
+
+    for document_id, rows in submitted.items():
+        expected = current.get(document_id, [])
+        if sorted(rows, key=chunk_id) != sorted(expected, key=chunk_id):
+            raise ValueError(
+                f"Snapshot for {document_id} differs from the complete CKAN source "
+                f"(file: {len(rows)}, source: {len(expected)} records). "
+                "Fetch a fresh snapshot before replacing sources."
+            )
+
+
+def write_spike_records(
+    connection, records: list[dict], *, replace_sources: bool = False,
+) -> dict[str, int]:
+    """Write source documents atomically. A replacement must be verified first."""
+    grouped = _group_by_document(records)
     totals = {"inserted": 0, "updated": 0, "unchanged": 0}
     if replace_sources:
-        sources = {f"lviv-open-data.{source.key}": source for source in SOURCE_DEFINITIONS.values()}
         for document_id, rows in grouped.items():
-            source = sources.get(document_id)
+            source = SOURCES_BY_DOCUMENT.get(document_id)
             if source is None or any(
                 row["metadata"].get("source_kind") != "city_open_data"
                 or row["metadata"].get("source_dataset_id") != source.dataset_id
@@ -78,7 +116,7 @@ def write_spike_records(
                         "OR (metadata->>'chunk_id') <> ALL(%s))",
                         (
                             document_id,
-                            sources[document_id].dataset_id,
+                            SOURCES_BY_DOCUMENT[document_id].dataset_id,
                             [row["metadata"]["chunk_id"] for row in rows],
                         ),
                     )
@@ -100,6 +138,9 @@ def _safe_database_target(url: str) -> str:
 async def import_snapshot(
     records: list[dict], *, apply: bool, replace_sources: bool = False,
 ) -> dict:
+    if replace_sources:
+        _verify_complete_replacement(records)
+
     embedder = create_embedder()
     prepared = await embed_spike_records(
         records,
@@ -213,7 +254,7 @@ def main() -> None:
     parser.add_argument(
         "--replace-sources",
         action="store_true",
-        help="With --apply, treat each included source as a complete snapshot and remove its stale records.",
+        help="With --apply, verify each included source against CKAN before removing stale records.",
     )
     args = parser.parse_args()
 

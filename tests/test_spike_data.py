@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import httpx
+import psycopg
 import pytest
 
 from app import import_spike_data
@@ -243,6 +244,21 @@ def test_normalized_jsonl_rejects_bad_and_duplicate_rows_safely():
     ]
 
 
+def test_schools_accept_current_address_fields_and_lack_of_subordination():
+    source = SOURCE_DEFINITIONS["schools"]
+    row = {
+        "_id": 1, "fullName": "Тестова школа", "orgIdentifier": "12345678",
+        "addressPostName": "Львів", "addressThoroughfareType": "вул.",
+        "addressThoroughfare": "Прикладна", "addressLocatorDesignator": "14",
+    }
+
+    records, rejected = parse_source_rows(source, [row], provenance(source))
+
+    assert not rejected
+    assert records[0]["metadata"]["address"] == "Львів, вул. Прикладна, 14"
+    assert records[0]["metadata"]["entity_type"] == "Заклад загальної середньої освіти"
+
+
 def test_checked_in_snapshot_has_valid_records_and_source_identifiers():
     snapshot = Path(__file__).resolve().parents[1] / "data" / "spike" / "lviv_open_data.jsonl"
     records, rejected = load_normalized_jsonl(snapshot.read_text(encoding="utf-8-sig"))
@@ -316,6 +332,27 @@ def test_fetch_source_rejects_unapproved_noncommercial_license():
             raise AssertionError("A noncommercial license must not be accepted")
     finally:
         client.close()
+
+
+def test_fetch_source_rejects_overlapping_pages(monkeypatch):
+    source = SOURCE_DEFINITIONS["health_facilities"]
+    monkeypatch.setattr("app.spike_data.PAGE_SIZE", 1)
+
+    def handler(request):
+        if request.url.path.endswith("/package_show"):
+            payload = {"id": source.dataset_id, "license_id": "cc-by"}
+        elif request.url.path.endswith("/resource_show"):
+            payload = {
+                "id": source.resource_id, "package_id": source.dataset_id,
+                "datastore_active": True,
+            }
+        else:
+            payload = {"total": 2, "records": [healthcare_row()]}
+        return httpx.Response(200, json={"success": True, "result": payload})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(SpikeSourceError, match="repeated CKAN row ID"):
+            fetch_source(client, source)
 
 
 def test_write_spike_records_groups_by_document_and_counts(monkeypatch):
@@ -409,3 +446,59 @@ def test_replace_spike_records_rejects_invalid_snapshot_before_import(monkeypatc
     assert exc.value.code == 1
     assert json.loads(report.read_text(encoding="utf-8"))["rejected_records"] == 1
     apply.assert_not_awaited()
+
+
+def test_replace_rejects_partial_source_and_leaves_database_unchanged(monkeypatch, tmp_path, capsys):
+    health = SOURCE_DEFINITIONS["health_facilities"]
+    culture = SOURCE_DEFINITIONS["cultural_facilities"]
+    complete_health, rejected = parse_source_rows(
+        health, [healthcare_row(_id=index) for index in range(1, 101)], provenance(health),
+    )
+    assert not rejected
+    complete_culture, rejected = parse_source_rows(
+        culture, [{"_id": 1, "name": "Бібліотека", "type": "бібліотека", "settlement": "Львів"}],
+        provenance(culture),
+    )
+    assert not rejected
+    snapshot = tmp_path / "partial.jsonl"
+    snapshot.write_text(
+        "\n".join(json.dumps(row) for row in [*complete_culture, *complete_health[:10]]),
+        encoding="utf-8",
+    )
+    fetch = Mock(return_value=([*complete_culture, *complete_health], {}))
+    embed = Mock()
+    connect = Mock()
+    writer = Mock()
+    monkeypatch.setattr(import_spike_data, "fetch_and_parse", fetch)
+    monkeypatch.setattr(import_spike_data, "create_embedder", embed)
+    monkeypatch.setattr(psycopg, "connect", connect)
+    monkeypatch.setattr(import_spike_data, "write_records", writer)
+    monkeypatch.setattr(
+        "sys.argv", ["import_spike_data", "--input", str(snapshot), "--apply", "--replace-sources"],
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        import_spike_data.main()
+
+    assert exc.value.code == 1
+    assert "file: 10, source: 100" in capsys.readouterr().err
+    fetch.assert_called_once_with([culture.key, health.key])
+    embed.assert_not_called()
+    connect.assert_not_called()
+    writer.assert_not_called()
+
+
+def test_replacement_checks_records_not_just_counts(monkeypatch):
+    source = SOURCE_DEFINITIONS["health_facilities"]
+    complete, rejected = parse_source_rows(
+        source, [healthcare_row(_id=1), healthcare_row(_id=2)], provenance(source),
+    )
+    assert not rejected
+    fetch = Mock(return_value=(complete, {}))
+    monkeypatch.setattr(import_spike_data, "fetch_and_parse", fetch)
+
+    import_spike_data._verify_complete_replacement(list(reversed(complete)))
+
+    edited = [complete[0], {**complete[1], "content": "Змінений опис."}]
+    with pytest.raises(ValueError, match="file: 2, source: 2"):
+        import_spike_data._verify_complete_replacement(edited)

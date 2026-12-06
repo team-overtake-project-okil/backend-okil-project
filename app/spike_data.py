@@ -41,6 +41,7 @@ class SourceDefinition:
     detail_fields: tuple[tuple[str, str], ...] = ()
     coordinate_fields: tuple[str, str] | None = None
     type_fallback_name: bool = False
+    default_type: str = ""
 
 
 SOURCE_DEFINITIONS: dict[str, SourceDefinition] = {
@@ -67,16 +68,17 @@ SOURCE_DEFINITIONS: dict[str, SourceDefinition] = {
         resource_id="3a4e73ec-928e-48a4-975f-cbc3376ec156",
         category="study",
         entity_label="Заклад загальної середньої освіти",
-        scope="Перелік закладів загальної середньої освіти Львівської МТГ; у знімку всі записи позначені як комунальні.",
+        scope="Перелік закладів загальної середньої освіти Львівської МТГ.",
         name_fields=("fullName", "shortName"),
         type_fields=("subordination",),
-        locality_fields=("settlement",),
-        district_fields=("district",),
-        street_type_fields=("streetType",),
-        street_fields=("streetName",),
-        house_fields=("streetNumber",),
+        locality_fields=("settlement", "addressPostName", "addressAdminUnitL5", "addressAdminUnitL4"),
+        district_fields=("district", "addressAdminUnitL3"),
+        street_type_fields=("streetType", "addressThoroughfareType"),
+        street_fields=("streetName", "addressThoroughfare"),
+        house_fields=("streetNumber", "addressLocatorDesignator"),
         identity_fields=("orgIdentifier",),
         detail_fields=(("Коротка назва", "shortName"), ("Форма власності", "ownerShip")),
+        default_type="Заклад загальної середньої освіти",
     ),
     "preschools": SourceDefinition(
         key="preschools",
@@ -312,7 +314,7 @@ def normalize_source_record(
     if not isinstance(row, Mapping):
         return None, "record_not_object"
     name = _first(row, source.name_fields)
-    entity_type = _first(row, source.type_fields)
+    entity_type = _first(row, source.type_fields) or source.default_type
     if not entity_type:
         return None, "missing_type"
     if not name and source.type_fallback_name:
@@ -470,6 +472,7 @@ def fetch_source(
         raise SpikeSourceError(f"Source {source.key} has no active CKAN Datastore resource.")
 
     rows: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
     expected_total: int | None = None
     offset = 0
     while expected_total is None or offset < expected_total:
@@ -477,10 +480,11 @@ def fetch_source(
             "resource_id": source.resource_id,
             "limit": PAGE_SIZE,
             "offset": offset,
+            "sort": "_id asc",
         })
         total = page.get("total")
         page_rows = page.get("records")
-        if type(total) is not int or not isinstance(page_rows, list):
+        if type(total) is not int or total < 0 or not isinstance(page_rows, list) or page.get("total_was_estimated"):
             raise SpikeSourceError(f"Source {source.key} returned an invalid Datastore page.")
         if expected_total is None:
             expected_total = total
@@ -488,6 +492,13 @@ def fetch_source(
             raise SpikeSourceError(f"Source {source.key} changed during paging; retry the snapshot.")
         if not page_rows and offset < expected_total:
             raise SpikeSourceError(f"Source {source.key} returned an incomplete page.")
+        if offset + len(page_rows) > expected_total:
+            raise SpikeSourceError(f"Source {source.key} returned more rows than its declared total.")
+        for row in page_rows:
+            row_id = row.get("_id") if isinstance(row, dict) else None
+            if type(row_id) is not int or row_id in seen_ids:
+                raise SpikeSourceError(f"Source {source.key} returned an invalid or repeated CKAN row ID.")
+            seen_ids.add(row_id)
         rows.extend(page_rows)
         offset += len(page_rows)
         if len(page_rows) < PAGE_SIZE and offset < expected_total:
