@@ -44,7 +44,6 @@ def test_hexagon_list_returns_only_rating_and_includes_mobility(monkeypatch):
 def test_detail_keeps_existing_fields_and_adds_routes_from_hex_center(monkeypatch):
     client, db = _client(monkeypatch)
     result = Mock()
-    result.mappings.return_value.first.return_value = {"lat": 49.84, "lon": 24.03}
     result.mappings.return_value = [{"feature_id": 0, "geojson": '{"coordinates":[[24,49.8],[24.1,49.9]]}'}]
     db.execute.return_value = result
     monkeypatch.setattr(hexagons.settings, "TRAVELTIME_API_KEY", "test-key")
@@ -84,6 +83,7 @@ def test_detail_keeps_existing_fields_and_adds_routes_from_hex_center(monkeypatc
     response = client.get("/hexagons/hex-a", params=params)
 
     assert response.status_code == 200
+    db.execute.assert_awaited_once()
     body = response.json()
     assert body["overall_rating"] == 72
     assert body["routes"]["type"] == "FeatureCollection"

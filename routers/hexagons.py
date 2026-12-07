@@ -247,15 +247,6 @@ async def get_hexagon(
         and settings.TRAVELTIME_API_KEY
         and settings.TRAVELTIME_APP_ID
     ):
-        result = await db.execute(
-            select(
-                HexTable.geom.cast(Geometry).ST_Y().label("lat"),
-                HexTable.geom.cast(Geometry).ST_X().label("lon"),
-            ).where(cast(HexTable.h3_id, String) == h3_id)
-        )
-        row = result.mappings().first()
-        if row is None:
-            raise HTTPException(status_code=404, detail="Hexagon not found")
         try:
             destinations = [(lat, lon) for lat, lon, _ in anchors] if anchors else [LVIV_CENTER]
 

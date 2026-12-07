@@ -417,7 +417,8 @@ def test_hexagon_endpoints_include_and_apply_food(
     assert food["score"] == food_score
     assert food["enabled"] is (food_weight > 0)
 
-    assert db.execute.await_count == 4
+    hexagons.get_traveltime_routes.assert_not_awaited()
+    assert db.execute.await_count == 3
     for call in db.execute.await_args_list[:2]:
         query = call.args[0]
         assert "food" in query.selected_columns.keys()
