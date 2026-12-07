@@ -10,7 +10,9 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from redis.exceptions import RedisError
 
 from app.chat_protocol import ChatProtocolError, parse_message, parse_question, parse_request_id, parse_session_token
-from app.chat_service import ChatReplyError, REPLY_TIMEOUT_SECONDS, generate_next_prompt, generate_reply
+from app.chat_service import (
+    REPLY_TIMEOUT_SECONDS, ChatReplyError, checked_prompt_history, generate_next_prompt, generate_reply,
+)
 from app.chat_sessions import ChatSessionError, ChatSessionStore, ChatTurn
 from app.config import settings
 from app.chat_dialogue import NEED_CELL
@@ -59,6 +61,7 @@ async def run_reply(
             token, request_id, question, attempt, REPLY_TIMEOUT_SECONDS + 30
         )
         needs_cleanup = answer is None
+        history = checked_prompt_history(history)
         next_prompt = None
         await send({"type": "message.accepted", "requestId": request_id})
         if answer is None:
@@ -180,7 +183,7 @@ async def chat_websocket(websocket: WebSocket) -> None:
                         history = []
                     else:
                         snapshot = await store.snapshot(supplied_token)
-                        history = snapshot["history"]
+                        history = checked_prompt_history(snapshot["history"])
                         pending = snapshot.get("pending")
                         if pending and "requestId" in pending:
                             unfinished["pending"] = {

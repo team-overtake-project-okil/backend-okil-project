@@ -296,8 +296,8 @@ def test_failure_after_generation_started_does_not_retry_provider():
 
 @pytest.fixture
 def next_prompt_client(monkeypatch):
-    client = SimpleNamespace(next_prompt=AsyncMock(return_value="Які місця є в цій ділянці?"))
-    service, _, _ = backend([part("Які місця є в цій ділянці?", Intent.POI)])
+    client = SimpleNamespace(next_prompt=AsyncMock(return_value="Які місця є поблизу цієї ділянки?"))
+    service, _, _ = backend([part("Які місця є поблизу цієї ділянки?", Intent.POI)])
     service.client = client
     monkeypatch.setattr(chat_service, "_get_service", AsyncMock(return_value=service))
     return client
@@ -308,10 +308,10 @@ def test_next_prompt_uses_current_answer_and_explicit_context(next_prompt_client
     history[0]["nextPrompt"] = "Як працює OKIL?"
     question = "Чому така оцінка?"
     text = f"Ділянка Львова (H3: {OTHER_CELL}). Оцінка комфорту: 999/100. Категорії: Освіта: 999/100.\n\n{question}"
-    assert asyncio.run(chat_service.generate_next_prompt(text, "Оцінка 79", history)) == "Які місця є в цій ділянці?"
-    next_prompt_client.next_prompt.assert_awaited_once_with(
-        question, "Оцінка 79", OTHER_CELL, [history[0]["question"]], ["Як працює OKIL?"],
-    )
+    assert asyncio.run(chat_service.generate_next_prompt(text, "Оцінка 79", history)) == "Які місця є поблизу цієї ділянки?"
+    args = next_prompt_client.next_prompt.await_args.args
+    assert args[:-1] == (question, "Оцінка 79", OTHER_CELL, [history[0]["question"]], ["Як працює OKIL?"])
+    assert "Які місця є поблизу цієї ділянки?" in args[-1]
 
 
 def test_next_prompt_can_use_previous_user_hex_but_never_model_hex(next_prompt_client):
@@ -333,6 +333,7 @@ def test_invalid_or_repeated_next_prompts_are_omitted(next_prompt_client, sugges
     previous = turn("Як працює карта?")
     previous["nextPrompt"] = "Які категорії оцінює OKIL?"
     assert asyncio.run(chat_service.generate_next_prompt("Що таке OKIL?", "Опис", [previous])) is None
+    assert "Які категорії оцінює OKIL?" not in next_prompt_client.next_prompt.await_args.args[-1]
 
 
 def test_unrelated_answer_or_exhausted_deadline_does_not_call_ai(next_prompt_client):
@@ -388,15 +389,10 @@ def test_next_prompt_cancellation_is_not_swallowed(next_prompt_client):
     "Які критерії використовуються для оцінки категорії «Здоров’я» у проєкті OKIL?",
     "Поясни категорії оцінювання в Окіл",
 ])
-def test_generated_project_category_question_can_be_answered_without_hex(question, monkeypatch):
+def test_project_category_question_can_be_answered_without_hex(question):
     service, answer, db = backend([part(question.rstrip("?"), Intent.SCORE)])
     service.project_intent = Intent.PROJECT
-    service.client = SimpleNamespace(next_prompt=AsyncMock(return_value=question))
-    monkeypatch.setattr(chat_service, "_get_service", AsyncMock(return_value=service))
-
-    suggestion = asyncio.run(chat_service.generate_next_prompt("Що таке OKIL?", "Опис проєкту", []))
-    assert suggestion == question
-    assert asyncio.run(service.reply(suggestion, [turn("Що таке OKIL?")])) == "Відповідь AI"
+    assert asyncio.run(service.reply(question, [turn("Що таке OKIL?")])) == "Відповідь AI"
     answer.assert_awaited_once_with(db, service.client, question.rstrip("?"), Intent.PROJECT, None)
 
 
@@ -411,40 +407,36 @@ def test_category_faq_correction_does_not_override_cell_or_place_questions(quest
     assert service._explicit_intent(question) is None
 
 
-@pytest.mark.parametrize("intent, cell, expected", [
-    (Intent.POI, None, None),
-    (Intent.SCORE, None, None),
-    (AssistantIntent.TRANSIT_LINES, None, None),
-    (Intent.POI, CELL, "Які місця є в цій ділянці?"),
+@pytest.mark.parametrize("with_state", [False, True])
+@pytest.mark.parametrize("candidate", [
+    "Які критерії якості повітря в OKIL?",
+    "Як порівняти Львів і Київ за ціною оренди в OKIL?",
+    "Яка найближча аптека відкрита цілодобово?",
+    f"Яка оцінка {OTHER_CELL}?",
+    "Чи є аптеки поблизу цієї ділянки? Покажи години роботи.",
 ])
-def test_next_prompt_requiring_missing_context_is_omitted(monkeypatch, intent, cell, expected):
-    suggestion = "Які місця є в цій ділянці?"
-    service, _, _ = backend([part(suggestion, intent)])
-    service.client = SimpleNamespace(next_prompt=AsyncMock(return_value=suggestion))
-    monkeypatch.setattr(chat_service, "_get_service", AsyncMock(return_value=service))
-    history = [turn(cell)] if cell else []
-    assert asyncio.run(chat_service.generate_next_prompt("OKIL", "Опис", history)) == expected
+def test_unsupported_next_prompt_is_omitted_even_with_a_cell(next_prompt_client, candidate, with_state):
+    next_prompt_client.next_prompt.return_value = candidate
+    state = {} if with_state else None
+    result = asyncio.run(chat_service.generate_next_prompt("Що є поруч?", "Опис", [turn(CELL)], state=state))
+    assert result is None
+    assert candidate not in next_prompt_client.next_prompt.await_args.args[-1]
+    assert not state
 
 
-def test_unrelated_or_model_invented_hex_suggestion_is_omitted(monkeypatch):
-    service, _, _ = backend([])
-    service.classifier.parse_query.return_value.unrelated_parts = ["Дай рецепт"]
-    service.client = SimpleNamespace(next_prompt=AsyncMock(return_value="Дай рецепт"))
-    monkeypatch.setattr(chat_service, "_get_service", AsyncMock(return_value=service))
-    assert asyncio.run(chat_service.generate_next_prompt("OKIL", "Опис", [])) is None
-    service.client.next_prompt.return_value = f"Яка оцінка {OTHER_CELL}?"
-    service.classifier.parse_query.reset_mock()
-    assert asyncio.run(chat_service.generate_next_prompt("OKIL", "Опис", [turn(CELL)])) is None
-    service.classifier.parse_query.assert_not_awaited()
-
-
-def test_suggestion_classifier_failure_does_not_discard_main_answer(monkeypatch):
-    service, _, _ = backend([])
-    service.classifier.parse_query.side_effect = RuntimeError("classification failed")
-    service.client = SimpleNamespace(next_prompt=AsyncMock(return_value="Які категорії оцінює OKIL?"))
-    monkeypatch.setattr(chat_service, "_get_service", AsyncMock(return_value=service))
-    assert asyncio.run(chat_service.generate_next_prompt("Що таке OKIL?", "Опис", [])) is None
-
+def test_cell_next_prompt_requires_user_cell_and_records_its_handler(next_prompt_client):
+    suggestion = "Чи є аптеки поблизу цієї ділянки?"
+    next_prompt_client.next_prompt.return_value = suggestion
+    state = {}
+    assert asyncio.run(chat_service.generate_next_prompt("Що таке Окіл?", CELL, [], state=state)) is None
+    assert suggestion not in next_prompt_client.next_prompt.await_args.args[-1]
+    assert state == {}
+    assert asyncio.run(chat_service.generate_next_prompt("Яка оцінка?", "Опис", [turn(CELL)], state=state)) == suggestion
+    assert state == {"offerQuestion": suggestion, "offerIntent": "poi"}
+    history = [{**turn(CELL), **state, "nextPrompt": suggestion}]
+    for text in ("так", suggestion):
+        resolved = chat_service.resolve(text, history)
+        assert (resolved.question, resolved.intent) == (suggestion, "poi")
 
 
 def test_weight_simulation_is_not_overridden_by_score_faq():
