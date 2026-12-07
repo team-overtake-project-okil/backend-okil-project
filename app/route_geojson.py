@@ -28,6 +28,8 @@ def transit_mode(part: dict) -> str:
     if mode in {"walk", "walking", "pedestrian", "car"}:
         return mode
     line = str(part.get("line") or part.get("route_number") or "").strip().lower()
+    if re.fullmatch(r"(?:[аa]\s*\d{1,3}[аa]?|\d{1,3}[аa])", line):
+        return "bus"
     description = " ".join((mode, line, str(part.get("directions") or "").lower()))
     if "trolley" in description or "тролейбус" in description or re.match(r"^(?:тр|tr)\s*\d", line):
         return "trolleybus"

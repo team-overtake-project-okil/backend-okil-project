@@ -1,4 +1,4 @@
-from app.route_geojson import route_number_key, transit_route_number
+from app.route_geojson import route_number_key, transit_mode, transit_route_number
 
 LVIV_CENTER = (49.8397, 24.0297)
 
@@ -11,7 +11,7 @@ LVIV_VALID_TRANSIT_ROUTE_NUMBERS = {
     }),
     "bus": frozenset({
         "1A", "3A", "5A", "6A", "8A", "10", "11", "16", "18", "19",
-        "20", "23", "29", "32", "37", "40", "46", "47A", "48", "49A",
+        "20", "23", "29", "32", "37", "40", "46", "47", "47A", "48", "49A", "51",
         "52", "53", "61", "67", "84", "92",
         "12", "14", "15", "17", "21", "22", "25", "27", "31", "34",
         "41", "43", "45", "57",
@@ -24,6 +24,9 @@ def allowed_gtfs_route_ids(routes: list[dict]) -> set[str]:
     for route in routes:
         name = route.get("route_short_name", "").strip()
         route_type = route.get("route_type")
+        if route_type == "3" and transit_mode({"line": name}) == "bus":
+            allowed.add(route["route_id"])
+            continue
         if route_type == "0":
             mode = "tram"
         elif route_type == "11" or (route_type == "3" and name.casefold().startswith("тр")):

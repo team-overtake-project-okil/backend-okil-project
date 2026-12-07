@@ -63,9 +63,20 @@ _BUS_GEOMETRY_SQL = text("""
                ST_SetSRID(ST_MakePoint(lon2, lat2), 4326)::geography AS alighting
         FROM requests q
         JOIN routes r ON r.source = 'easyway'
-        WHERE translate(upper(trim(split_part(r.name, ':', 1))), 'А', 'A')
+        CROSS JOIN LATERAL (
+            SELECT translate(upper(trim(split_part(r.name, ':', 1))), 'А', 'A') AS label
+        ) n
+        WHERE n.label
               ~ (CASE mode WHEN 'tram' THEN '^Т' WHEN 'trolleybus' THEN '^ТР'
                      WHEN 'bus' THEN '^(A|ТР)' ELSE '^A' END || '0*' || number || '$')
+           OR (mode = 'bus' AND number IN ('1A', '3A', '6A')
+               AND n.label ~ ('^A0*' || rtrim(number, 'A') || '$')
+               AND NOT EXISTS (
+                   SELECT 1 FROM routes exact
+                   WHERE exact.source = r.source
+                     AND translate(upper(trim(split_part(exact.name, ':', 1))), 'А', 'A')
+                         ~ ('^A0*' || number || '$')
+               ))
     ), ordered AS (
         SELECT g.*, lag(end_stop_id) OVER w AS previous_end,
                lag(sequence_order) OVER w AS previous_order
