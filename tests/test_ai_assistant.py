@@ -214,6 +214,25 @@ def test_project_methodology_question_passes_retrieved_text_to_groq(monkeypatch)
     assert result == "Пояснення радіусів"
 
 
+@pytest.mark.parametrize("rows", [[], [{"text": "Окіл охоплює Львів."}]])
+def test_ecology_criteria_question_uses_complete_scoring_catalog(rows, monkeypatch):
+    question = "Які критерії екології в проєкті OKIL?"
+    db = FakeDatabase([FakeResult(rows)])
+    monkeypatch.setattr(ai_assistant, "AsyncSession", lambda *, bind: nullcontext(db))
+    client = AsyncMock()
+    vector = [1.0] + [0.0] * (ai_assistant.EMBEDDING_DIMENSIONS - 1)
+
+    asyncio.run(answer_intent(db, client, question, Intent.PROJECT_INFO, query_embedding=vector))
+
+    client.answer.assert_awaited_once()
+    _, _, context = client.answer.await_args.args
+    catalog, *retrieved = context["knowledge_fragments"]
+    assert "Повний перелік" in catalog
+    assert all(name in catalog for name in ai_assistant.CATEGORY_NAMES.values())
+    assert "еколог" not in catalog.casefold()
+    assert retrieved == [row["text"] for row in rows]
+
+
 def test_hex_score_also_receives_relevant_vector_knowledge(monkeypatch):
     expected_vector = [1.0] + [0.0] * (ai_assistant.EMBEDDING_DIMENSIONS - 1)
     score_context = {"h3_id": "8928308280bffff", "overall_rating": 72, "categories": []}
@@ -235,6 +254,7 @@ def test_hex_score_also_receives_relevant_vector_knowledge(monkeypatch):
             ]
             return "Оцінка з поясненням"
 
+    monkeypatch.setattr(ai_assistant, "AsyncSession", lambda *, bind: nullcontext(None))
     monkeypatch.setattr(ai_assistant, "get_hex_information", get_hex_information)
     monkeypatch.setattr(ai_assistant, "get_knowledge_fragments", get_knowledge_fragments)
     result = asyncio.run(
@@ -606,7 +626,7 @@ def test_groq_next_prompt_uses_bounded_context_and_optional_json(monkeypatch, pa
     groq.last_used_model = "main-answer-model"
     result = asyncio.run(groq.next_prompt(
         "Що таке OKIL?", "а" * 9000, None,
-        ["old", "q1", "q2", "q3"], ["old", "s1", "s2", "s3"],
+        ["old", "q1", "q2", "q3"], ["old", "s1", "s2", "s3"], ["Які категорії оцінює OKIL?"],
     ))
     assert result == expected
     assert groq.last_used_model == "main-answer-model"
@@ -615,6 +635,7 @@ def test_groq_next_prompt_uses_bounded_context_and_optional_json(monkeypatch, pa
     assert body["max_completion_tokens"] == ai_assistant.NEXT_PROMPT_MAX_TOKENS
     assert json.loads(body["messages"][1]["content"]) == {
         "question": "Що таке OKIL?", "answer": "а" * 8000, "h3_id": None,
+        "allowed_questions": ["Які категорії оцінює OKIL?"],
         "recent_questions": ["q1", "q2", "q3"], "previous_suggestions": ["s1", "s2", "s3"],
     }
 
