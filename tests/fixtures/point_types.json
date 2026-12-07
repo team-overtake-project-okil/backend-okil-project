@@ -173,5 +173,26 @@
     "radius_of_influence_1": 400,
     "radius_of_influence_2": 800,
     "radius_of_influence_3": 1200
+  },
+  {
+    "type": "park",
+    "category": "enjoyment",
+    "radius_of_influence_1": 300,
+    "radius_of_influence_2": 700,
+    "radius_of_influence_3": 1500
+  },
+  {
+    "type": "theater",
+    "category": "enjoyment",
+    "radius_of_influence_1": 600,
+    "radius_of_influence_2": 1200,
+    "radius_of_influence_3": 2500
+  },
+  {
+    "type": "entertainment",
+    "category": "enjoyment",
+    "radius_of_influence_1": 600,
+    "radius_of_influence_2": 1200,
+    "radius_of_influence_3": 2500
   }
 ]

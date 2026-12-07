@@ -93,6 +93,21 @@ def test_detail_keeps_existing_fields_and_adds_routes_from_hex_center(monkeypatc
         "hex-a", (49.84, 24.03), "bus", hexagons.LVIV_CENTER
     )
 
+    route_lookup = hexagons.get_traveltime_routes
+    route_lookup.reset_mock()
+    params["weight_mobility"] = 0
+    response = client.get("/hexagons/hex-a", params=params)
+    assert response.status_code == 200
+    assert response.json()["routes"] == {"type": "FeatureCollection", "features": []}
+    route_lookup.assert_not_awaited()
+
+    response = client.get("/hexagons/hex-a", params={
+        **params, "anchor_lat": 49.83, "anchor_lon": 24.01,
+    })
+    assert response.status_code == 200
+    assert response.json()["routes"]["features"]
+    route_lookup.assert_awaited_once_with("hex-a", (49.84, 24.03), "bus", (49.83, 24.01))
+
 
 @pytest.mark.parametrize("path", ["/hexagons", "/hexagons/hex-a"])
 def test_local_mode_excludes_mobility_and_skips_both_providers(monkeypatch, path):

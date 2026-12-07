@@ -11,7 +11,7 @@ from sqlalchemy.exc import DBAPIError
 from app.chat_sessions import ChatTurn
 from app.hex_addresses import get_hex_addresses, hexagon_map_link
 from app.chat_dialogue import (
-    HEX_CONTENTS_QUESTION, NEED_CELL, NEAREST_PHARMACY_HOURS, Resolution,
+    FOLLOW_UP_INTENTS, HEX_CONTENTS_QUESTION, NEED_CELL, NEAREST_PHARMACY_HOURS, Resolution,
     ranking, requested_nearby_types, resolve,
 )
 from app.intent_classifier import Intent, split_query
@@ -19,7 +19,6 @@ from app.intent_classifier import Intent, split_query
 # Allow up to a minute for TravelTime and leave time to generate the reply.
 REPLY_TIMEOUT_SECONDS = 90
 NEXT_PROMPT_TIMEOUT_SECONDS = 3.0
-MAX_NEXT_PROMPT_LENGTH = 240
 UNRELATED_REPLY = "Я допомагаю з питаннями про OKIL, оцінки ділянок і місця в них. Уточніть запитання."
 H3_ID_PATTERN = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{15}(?![0-9a-fA-F])")
 HEX_CONTEXT_INTENTS = frozenset({
@@ -286,6 +285,15 @@ async def _connected_session(session_factory):
             return
 
 
+def _resolved_answer(resolved: Resolution, state) -> str:
+    if state is not None:
+        if resolved.intent:
+            state.update(activeQuestion=resolved.question, activeIntent=resolved.intent)
+        else:
+            state["social"] = True
+    return resolved.answer
+
+
 class ChatAIService:
     """Connect chat history and the intent classifier to answer generation."""
 
@@ -429,9 +437,7 @@ class ChatAIService:
             resolved = Resolution(answer="Уточніть, про який із названих гексів ідеться.")
 
         if resolved.answer:
-            if state is not None:
-                state["social"] = True
-            return resolved.answer
+            return _resolved_answer(resolved, state)
         question = resolved.question
         if (not resolved.intent and not self._explicit_intent(question)
                 and hasattr(type(self.client), "dialogue_choice")
@@ -453,9 +459,7 @@ class ChatAIService:
             if choice in choices:
                 resolved = resolve(equivalents[choice], history)
                 if resolved.answer:
-                    if state is not None:
-                        state["social"] = True
-                    return resolved.answer
+                    return _resolved_answer(resolved, state)
                 question = resolved.question
         query_embeddings = {}
         if resolved.intent:
@@ -546,8 +550,6 @@ class ChatAIService:
                             kwargs["comparison_names"] = names_by_cell
                     if overview_name is not None and intent == Intent.NEIGHBORHOOD_CONTEXT:
                         kwargs["overview_name"] = overview_name
-                    if intent.value == "project_info" and query_embedding is not None:
-                        kwargs["query_embedding"] = query_embedding
                     if intent.value in {
                         "hex_score", "hex_overview", "mobility_routes", "weights_simulation",
                         "neighborhood_context", "infrastructure_gaps", "top_hexagons", "compare_hexagons",
@@ -612,9 +614,7 @@ async def generate_reply(text: str, history: Sequence[ChatTurn], **options) -> s
     try:
         resolved = resolve(_question_text(text), history)
         if resolved.answer:
-            if options.get("state") is not None:
-                options["state"]["social"] = True
-            return resolved.answer
+            return _resolved_answer(resolved, options.get("state"))
         service = await _get_service()
         return await service.reply(text, history, **options)
     except ChatReplyError:
@@ -648,22 +648,30 @@ def _normalized_prompt(text: str) -> str:
     return " ".join(re.findall(r"\w+", text.casefold()))
 
 
-def _validated_next_prompt(suggestion: str | None, previous_texts: Sequence[str]) -> str | None:
-    if not isinstance(suggestion, str):
-        return None
-    suggestion = suggestion.strip()
-    # Keep this an optional plain-text field, never provider JSON, markup or links.
-    if (
-        not suggestion
-        or len(suggestion) > MAX_NEXT_PROMPT_LENGTH
-        or any(not char.isprintable() for char in suggestion)
-        or re.search(r"[<>{}\[\]`*_#]|https?://|www\.", suggestion, re.IGNORECASE)
-    ):
-        return None
-    normalized = _normalized_prompt(suggestion)
-    if not normalized or normalized in {_normalized_prompt(text) for text in previous_texts}:
-        return None
-    return suggestion
+def checked_prompt_history(history: list[ChatTurn]) -> list[ChatTurn]:
+    """Hide obsolete offers on reconnect, replay and confirmation of saved turns."""
+    for index, turn in enumerate(history):
+        if "nextPrompt" not in turn:
+            continue
+        question = turn["nextPrompt"]
+        intent = FOLLOW_UP_INTENTS.get(question)
+        if intent in HEX_CONTEXT_INTENTS:
+            try:
+                cell = turn.get("offerHexId") or turn.get("activeHexId")
+                if cell is None:
+                    cell = hex_context(turn["question"], history[:index])
+                if cell is None:
+                    intent = None
+                else:
+                    turn["offerHexId"] = cell
+            except ChatReplyError:
+                intent = None
+        if intent is None:
+            for key in ("nextPrompt", "offerQuestion", "offerIntent", "offerHexId"):
+                turn.pop(key, None)
+        elif "offerIntent" in turn or "offerQuestion" in turn or "offerHexId" in turn:
+            turn.update(offerQuestion=question, offerIntent=intent)
+    return history
 
 
 async def generate_next_prompt(
@@ -679,7 +687,6 @@ async def generate_next_prompt(
         return None
     try:
         async with asyncio.timeout(min(timeout_seconds, NEXT_PROMPT_TIMEOUT_SECONDS)):
-            service = await _get_service()
             question = _question_text(text)
             previous_questions = [_question_text(turn["question"]) for turn in history]
             previous_suggestions = [turn["nextPrompt"] for turn in history if "nextPrompt" in turn]
@@ -687,39 +694,26 @@ async def generate_next_prompt(
             cell = (state or {}).get("activeHexId") or (matches[0][1] if len(matches) == 1 else None)
             if cell is None:
                 cell = hex_context(text, history)
+            seen = {_normalized_prompt(q) for q in [question, *previous_questions, *previous_suggestions]}
+            choices = [
+                prompt for prompt, intent in FOLLOW_UP_INTENTS.items()
+                if (cell or intent not in HEX_CONTEXT_INTENTS) and _normalized_prompt(prompt) not in seen
+            ]
+            if not choices:
+                return None
+            service = await _get_service()
             suggestion = await service.client.next_prompt(
-                question, answer, cell, previous_questions, previous_suggestions
+                question, answer, cell, previous_questions, previous_suggestions, choices
             )
-            suggestion = _validated_next_prompt(
-                suggestion, [question, *previous_questions, *previous_suggestions]
-            )
-            if suggestion is None or _unavailable_data_answer(suggestion):
+            if suggestion not in choices:
                 return None
             if state is not None:
-                candidate = resolve(suggestion, history)
-                if candidate.answer:
-                    return None
-                if candidate.intent:
-                    if candidate.intent in HEX_CONTEXT_INTENTS and not cell:
-                        return None
-                    state.update(offerQuestion=candidate.question, offerIntent=candidate.intent)
-                    if candidate.intent in HEX_CONTEXT_INTENTS:
-                        state["offerHexId"] = cell
+                intent = FOLLOW_UP_INTENTS[suggestion]
+                state.update(offerQuestion=suggestion, offerIntent=intent)
+                if intent in HEX_CONTEXT_INTENTS:
+                    state["offerHexId"] = cell
                 else:
-                    parsed = await service.classifier.parse_query(suggestion)
-                    parts = service._resolved_parts(parsed)
-                    if parsed.unrelated_parts or len(parts) != 1:
-                        return None
-                    part, intent = parts[0]
-                    if intent.value == "compare_hexagons" or (intent.value in HEX_CONTEXT_INTENTS and not cell):
-                        return None
-                    if any(h.lower() != cell for h in H3_ID_PATTERN.findall(part)):
-                        return None
-                    state.update(offerQuestion=part, offerIntent=intent.value)
-                    if intent.value in HEX_CONTEXT_INTENTS:
-                        state["offerHexId"] = cell
-            elif not await service.supports_next_prompt(suggestion, cell):
-                return None
+                    state.pop("offerHexId", None)
             return suggestion
     except Exception as exc:
         # Cancellation still propagates, including when the socket disconnects.

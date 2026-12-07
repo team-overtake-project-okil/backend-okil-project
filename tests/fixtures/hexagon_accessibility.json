@@ -185,6 +185,27 @@
       "r1": 400,
       "nearest_point_dist_m": 223.25765558808416,
       "num_objects_in_radius": 2
+    },
+    {
+      "type": "park",
+      "category": "enjoyment",
+      "r1": 300,
+      "nearest_point_dist_m": 240.0,
+      "num_objects_in_radius": 2
+    },
+    {
+      "type": "theater",
+      "category": "enjoyment",
+      "r1": 600,
+      "nearest_point_dist_m": 410.0,
+      "num_objects_in_radius": 1
+    },
+    {
+      "type": "entertainment",
+      "category": "enjoyment",
+      "r1": 600,
+      "nearest_point_dist_m": 320.0,
+      "num_objects_in_radius": 3
     }
   ]
 }

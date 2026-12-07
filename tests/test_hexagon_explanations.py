@@ -1,5 +1,8 @@
 import asyncio
 import json
+import re
+import sqlite3
+from contextlib import closing
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -157,7 +160,7 @@ def test_detail_endpoint_returns_only_explanation_and_stored_rating(api, monkeyp
     assert "radius_of_influence_2" not in sql
     assert "radius_of_influence_1 AS r1" in sql
     assert "COALESCE" not in sql
-    assert "count(*) FILTER" in sql
+    assert "count(DISTINCT d.entity_key) FILTER" in sql
     assert "min(d.distance_m)" in sql
 
 
@@ -176,3 +179,44 @@ def test_list_endpoint_does_not_query_explanation_data(api):
     assert status == 200
     assert set(body[0]) == {"h3_id", "overall_rating"}
     db.execute.assert_awaited_once()
+
+
+def test_park_count_uses_imported_park_id_instead_of_name():
+    from app.category_narratives.repository import fetch_type_accessibility
+
+    db = Mock(execute=AsyncMock(return_value=result()))
+    asyncio.run(fetch_type_accessibility(db, "891e7688377ffff"))
+    sql = str(db.execute.await_args.args[0])
+    objects = sql.split("objects AS (", 1)[1].split(")\n        SELECT pt.type", 1)[0]
+    # Execute the entity-key projection with fixture rows. SQLite supplies the
+    # regex functions here so the test can run without a PostGIS database.
+    objects = objects.replace("external_id ~ ", "external_id REGEXP ")
+
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.create_function(
+            "regexp", 2, lambda pattern, value: bool(re.search(pattern, value or "")),
+        )
+        connection.create_function(
+            "regexp_replace", 3, lambda value, pattern, replacement: re.sub(pattern, replacement, value),
+        )
+        connection.executescript("""
+            CREATE TABLE points (id, type, name, geom, source, external_id);
+            CREATE TABLE stops (id, geom);
+        """)
+        connection.executemany(
+            "INSERT INTO points VALUES (?, 'park', 'Сквер', NULL, ?, ?)",
+            [
+                (1, "lviv_city_council_parks", "park_0123456789ab_0"),
+                (2, "lviv_city_council_parks", "park_0123456789ab_1"),
+                (3, "lviv_city_council_parks", "park_0123456789ab_2_0"),
+                (4, "lviv_city_council_parks", "park_0123456789ab_2_1"),
+                (5, "lviv_city_council_parks", "legacy_park_id"),
+                (6, "another_source", "park_0123456789ab_0"),
+            ],
+        )
+        keys = connection.execute(f"SELECT entity_key FROM ({objects}) WHERE type = 'park'").fetchall()
+
+    assert sorted(keys) == [
+        ("5",), ("6",), ("park_0123456789ab",), ("park_0123456789ab",),
+        ("park_0123456789ab_2",), ("park_0123456789ab_2",),
+    ]

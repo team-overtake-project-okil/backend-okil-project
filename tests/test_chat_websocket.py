@@ -87,6 +87,22 @@ def test_streamed_sentences_reconcile_with_saved_answer(client):
         assert open_session(ws, ready["sessionToken"])["history"][0]["answer"] == answer
 
 
+def test_ecology_criteria_answer_reaches_chat_without_ai_providers(client, monkeypatch):
+    http, _, _ = client
+    monkeypatch.setattr(chat, "generate_reply", chat_service.generate_reply)
+    question = "Які критерії екології в проєкті OKIL?"
+    with connect(http) as ws:
+        session = open_session(ws)
+        send(ws, text=question)
+        accepted(ws)
+        event = ws.receive_json()
+        assert event["type"] == "answer.completed"
+        assert "немає окремої категорії «Екологія»" in event["text"]
+        assert "Якість повітря й рівень шуму не входять" in event["text"]
+        saved = open_session(ws, session["sessionToken"])["history"][0]
+        assert saved["answer"] == event["text"]
+
+
 def test_frontend_payload_gets_answer_and_session_restores_without_duplicate_ai_call(client):
     http, reply, _ = client
     with connect(http) as ws:
@@ -224,6 +240,56 @@ def test_origin_check_remains_in_place(client):
     with pytest.raises(WebSocketDisconnect):
         with http.websocket_connect("/ws/chat", headers={"origin": "https://untrusted.test"}):
             pytest.fail("Untrusted Origin must be rejected")
+    reply.assert_not_awaited()
+
+
+@pytest.mark.parametrize("candidate, accepted_offer", [
+    ("Які категорії оцінює OKIL?", True),
+    ("Які критерії якості повітря в OKIL?", False),
+])
+def test_completed_answer_only_offers_supported_followups(client, monkeypatch, candidate, accepted_offer):
+    http, _, _ = client
+    selector = AsyncMock(return_value=candidate)
+    service = SimpleNamespace(client=SimpleNamespace(next_prompt=selector))
+    monkeypatch.setattr(chat_service, "_get_service", AsyncMock(return_value=service))
+    monkeypatch.setattr(chat, "generate_reply", chat_service.generate_reply)
+    monkeypatch.setattr(chat, "generate_next_prompt", chat_service.generate_next_prompt)
+    with connect(http) as ws:
+        token = open_session(ws)["sessionToken"]
+        send(ws, text="Які критерії екології в проєкті OKIL?")
+        accepted(ws)
+        event = ws.receive_json()
+        assert event["type"] == "answer.completed"
+        saved = open_session(ws, token)["history"][0]
+        assert saved["answer"] == event["text"]
+        if accepted_offer:
+            assert event["nextPrompt"] == saved["nextPrompt"] == candidate
+            assert saved["offerIntent"] == "project_info"
+        else:
+            assert "nextPrompt" not in event and "nextPrompt" not in saved
+            assert "offerIntent" not in saved
+    selector.assert_awaited_once()
+
+
+@pytest.mark.parametrize("obsolete", [
+    "Як порівняти Львів і Київ за ціною оренди в OKIL?",
+    "Чи є аптеки поблизу цієї ділянки?",  # The saved turn has no cell.
+])
+def test_obsolete_follow_up_is_hidden_on_reconnect_and_replay(client, obsolete):
+    http, reply, store = client
+    with connect(http) as ws:
+        token = open_session(ws)["sessionToken"]
+    question = "Що таке OKIL?"
+    saved = {"requestId": "req_1", "question": question, "answer": "Мапа Львова."}
+    http.portal.call(store.begin, token, "req_1", question, "seed", 60)
+    http.portal.call(store.complete, token, "seed", {
+        **saved, "nextPrompt": obsolete, "offerQuestion": obsolete, "offerIntent": "project_info",
+    })
+    with connect(http) as ws:
+        assert open_session(ws, token)["history"] == [saved]
+        send(ws, text=question)
+        assert ws.receive_json()["type"] == "message.accepted"
+        assert ws.receive_json() == {"type": "answer.completed", "requestId": "req_1", "text": saved["answer"]}
     reply.assert_not_awaited()
 
 

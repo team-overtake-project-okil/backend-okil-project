@@ -12,7 +12,9 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from redis.exceptions import RedisError
 
 from app.chat_protocol import ChatProtocolError, parse_message, parse_question, parse_request_id, parse_session_token
-from app.chat_service import ChatReplyError, REPLY_TIMEOUT_SECONDS, generate_next_prompt, generate_reply
+from app.chat_service import (
+    REPLY_TIMEOUT_SECONDS, ChatReplyError, checked_prompt_history, generate_next_prompt, generate_reply,
+)
 from app.chat_sessions import MAX_SESSION_TURNS, ChatSessionError, ChatSessionStore, ChatTurn
 from app.config import settings
 from app.mobility_transport import mobility_modes
@@ -75,7 +77,7 @@ async def run_reply(
             token, request_id, question, attempt, REPLY_TIMEOUT_SECONDS + 30, request_context=request_context,
         )
         needs_cleanup = answer is None
-        history = _public_history(history)
+        history = checked_prompt_history(_public_history(history))
         next_prompt = None
         await send({"type": "message.accepted", "requestId": request_id})
         if answer is None:
@@ -197,7 +199,7 @@ async def chat_websocket(websocket: WebSocket) -> None:
                         history = []
                     else:
                         snapshot = await store.snapshot(supplied_token)
-                        history = snapshot["history"]
+                        history = checked_prompt_history(_public_history(snapshot["history"]))
                         pending = snapshot.get("pending")
                         if pending and "requestId" in pending:
                             unfinished["pending"] = {
@@ -205,7 +207,7 @@ async def chat_websocket(websocket: WebSocket) -> None:
                                 "status": "generating" if pending["deadline"] > time.time() else "interrupted",
                             }
                         token = supplied_token
-                    await send({"type": "session.ready", "sessionToken": token, "history": _public_history(history), **unfinished})
+                    await send({"type": "session.ready", "sessionToken": token, "history": history, **unfinished})
                     continue
 
                 request_id, question = parse_question(payload)
