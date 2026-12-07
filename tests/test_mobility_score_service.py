@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
+import json
 import math
 
 import pytest
@@ -130,6 +131,7 @@ def test_route_allowlist_respects_transit_kind():
             "coords": [],
         }]}
 
+    assert route_service._is_valid_transit_route(route("tram", "02"))
     assert route_service._is_valid_transit_route(route("tram", "7"))
     assert not route_service._is_valid_transit_route(route("minibus", "7"))
     assert route_service._is_valid_transit_route(route("trolleybus", "27"))
@@ -188,7 +190,7 @@ def test_bus_route_retries_by_fifteen_minutes_and_chooses_fastest(monkeypatch):
     assert result["routes"]["features"][0]["properties"]["label"] == "22"
 
 
-def test_bus_geometry_batches_all_collections_and_preserves_fallback():
+def test_bus_geometry_batches_all_collections_and_drops_unmatched_transit():
     from unittest.mock import AsyncMock, Mock
 
     def collection():
@@ -198,21 +200,20 @@ def test_bus_geometry_batches_all_collections_and_preserves_fallback():
         }]}
 
     complete, incomplete = collection(), collection()
-    original = incomplete["features"][0]["geometry"]["coordinates"].copy()
+    complete["features"][0]["properties"].update(mode="tram", route_number="02")
     first = [[24, 49.8], [24.005, 49.807], [24.01, 49.81]]
     second = [[24.01, 49.81], [24.02, 49.82]]
     db = Mock()
     db.execute = AsyncMock(return_value=Mock())
     db.execute.return_value.mappings.return_value = [
-        {"feature_id": feature, "point_order": order, "missing_stop": False,
-         "route_name": name, "geojson": {"type": "LineString", "coordinates": coords}}
-        for feature, order, name, coords in [(0, 0, "53", second), (0, 0, "92", first),
-                                             (0, 1, "92", second), (1, 0, "92", first),
-                                             (1, 1, "53", second)]
+        {"feature_id": 0, "geojson": json.dumps({"type": "LineString", "coordinates": coords})}
+        for coords in (first, second)
     ]
 
     asyncio.run(route_service.use_route_specific_bus_geometry([complete, incomplete], db))
 
     db.execute.assert_awaited_once()
+    ride = json.loads(db.execute.await_args.args[1]["rides"])[0]
+    assert (ride["mode"], ride["number"]) == ("tram", "2")
     assert complete["features"][0]["geometry"]["coordinates"] == first + second[1:]
-    assert incomplete["features"][0]["geometry"]["coordinates"] == original
+    assert incomplete["features"] == []

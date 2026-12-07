@@ -1,7 +1,5 @@
-from collections import defaultdict
 from datetime import datetime, time, timedelta
 import json
-import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -11,62 +9,39 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.mobility_transport import LVIV_CENTER, LVIV_VALID_TRANSIT_ROUTE_NUMBERS, mobility_modes
-from app.route_geojson import build_traveltime_routes_geojson
+from app.route_geojson import build_traveltime_routes_geojson, route_number_key, transit_mode, transit_route_number
 
 TRAVELTIME_ROUTES_URL = "https://api.traveltimeapp.com/v4/routes"
-_ROUTE_NUMBER = re.compile(r"(?<![A-Z0-9])(\d{1,3}[A-Z]?)(?![A-Z0-9])", re.IGNORECASE)
-_TRANSIT_NUMBER_IN_DIRECTIONS = re.compile(
-    r"(?:bus|tram|trolleybus|minibus|marshrutka)\s+(\d{1,3}[A-Z]?)(?![A-Z0-9])",
-    re.IGNORECASE,
-)
 
 
-def _transit_route_number(part: dict[str, Any]) -> str | None:
-    for key in ("line", "route_number", "route", "name"):
-        value = part.get(key)
-        if value is not None:
-            match = _ROUTE_NUMBER.search(str(value))
-            if match:
-                return match.group(1).upper()
-    directions = part.get("directions")
-    if isinstance(directions, str):
-        match = _TRANSIT_NUMBER_IN_DIRECTIONS.search(directions)
-        if match:
-            return match.group(1).upper()
-    return None
-
-
-def _database_route_number(route_name: str) -> str | None:
-    prefix = route_name.split(":", 1)[0].strip().upper()
-    match = re.search(r"\d{1,3}", prefix)
-    if not match:
-        return None
-    tail = prefix[match.end():]
-    suffix = "A" if tail and tail[0].isalpha() else ""
-    return f"{match.group(0)}{suffix}"
+def _transit_mode(mode: str) -> str:
+    if "trolley" in mode:
+        return "trolleybus"
+    if "tram" in mode:
+        return "tram"
+    if "minibus" in mode or "marshrutka" in mode:
+        return "minibus"
+    return "bus"
 
 
 def _is_valid_transit_route(route: dict[str, Any]) -> bool:
     transit_parts = []
     for part in route.get("parts", []):
-        mode = str(part.get("mode", "")).lower()
+        mode = transit_mode(part)
         if mode in {"walk", "walking"} or part.get("type") == "start_end":
             continue
         transit_parts.append(part)
     if not transit_parts:
         return False
     for part in transit_parts:
-        number = _transit_route_number(part)
+        number = transit_route_number(part)
         if number is None:
             return False
-        mode = str(part.get("mode", "")).lower()
-        route_type = (
-            "trolleybus" if "trolley" in mode else
-            "tram" if "tram" in mode else
-            "minibus" if "minibus" in mode or "marshrutka" in mode else
-            "bus"
-        )
-        if number not in LVIV_VALID_TRANSIT_ROUTE_NUMBERS[route_type]:
+        mode = transit_mode(part)
+        allowed = LVIV_VALID_TRANSIT_ROUTE_NUMBERS[_transit_mode(mode)]
+        if mode == "bus":
+            allowed = allowed | LVIV_VALID_TRANSIT_ROUTE_NUMBERS["trolleybus"]
+        if route_number_key(number) not in allowed:
             return False
     return True
 
@@ -76,106 +51,115 @@ class TravelTimeRouteFormatError(RuntimeError):
 
 
 _BUS_GEOMETRY_SQL = text("""
-    WITH points AS MATERIALIZED (
-        SELECT feature_id, point_order, lon, lat
-        FROM jsonb_to_recordset(CAST(:points AS jsonb)) AS input(
-            feature_id integer, point_order integer, lon double precision, lat double precision
+    WITH requests AS (
+        SELECT * FROM jsonb_to_recordset(CAST(:rides AS jsonb)) AS input(
+            feature_id integer, number text, mode text, lon1 float8, lat1 float8,
+            lon2 float8, lat2 float8
         )
-    ),
-    nearest AS MATERIALIZED (
-        SELECT coordinate.lon, coordinate.lat, stop.id AS stop_id
-        FROM (SELECT DISTINCT lon, lat FROM points) AS coordinate
+    ), candidates AS (
+        SELECT q.*, r.id AS route_id,
+               (mode = 'bus' AND upper(left(trim(r.name), 2)) = 'ТР') AS alternate_mode,
+               ST_SetSRID(ST_MakePoint(lon1, lat1), 4326)::geography AS boarding,
+               ST_SetSRID(ST_MakePoint(lon2, lat2), 4326)::geography AS alighting
+        FROM requests q
+        JOIN routes r ON r.source = 'easyway'
         CROSS JOIN LATERAL (
-            SELECT ST_SetSRID(ST_MakePoint(coordinate.lon, coordinate.lat), 4326)::geography AS geom
-        ) AS location
-        LEFT JOIN LATERAL (
-            SELECT id
-            FROM stops
-            WHERE source = 'easyway' AND ST_DWithin(geom, location.geom, 5)
-            ORDER BY ST_Distance(geom, location.geom), id
-            LIMIT 1
-        ) AS stop ON true
-    ),
-    legs AS MATERIALIZED (
-        SELECT p.feature_id, p.point_order, n.stop_id AS start_id,
-               lead(n.stop_id) OVER (PARTITION BY p.feature_id ORDER BY p.point_order) AS end_id
-        FROM points p
-        JOIN nearest n USING (lon, lat)
-    ),
-    segments AS MATERIALIZED (
-        SELECT g.start_stop_id, g.end_stop_id, g.id, r.name AS route_name,
-               ST_AsGeoJSON(g.geom::geometry) AS geojson
-        FROM (SELECT DISTINCT start_id, end_id FROM legs WHERE start_id <> end_id) AS pair
-        JOIN route_segment_geometries g ON g.start_stop_id = pair.start_id AND g.end_stop_id = pair.end_id
-        JOIN routes r ON r.id = g.route_id AND r.source = 'easyway'
+            SELECT translate(upper(trim(split_part(r.name, ':', 1))), 'А', 'A') AS label
+        ) n
+        WHERE n.label
+              ~ (CASE mode WHEN 'tram' THEN '^Т' WHEN 'trolleybus' THEN '^ТР'
+                     WHEN 'bus' THEN '^(A|ТР)' ELSE '^A' END || '0*' || number || '$')
+           OR (mode = 'bus' AND number IN ('1A', '3A', '6A')
+               AND n.label ~ ('^A0*' || rtrim(number, 'A') || '$')
+               AND NOT EXISTS (
+                   SELECT 1 FROM routes exact
+                   WHERE exact.source = r.source
+                     AND translate(upper(trim(split_part(exact.name, ':', 1))), 'А', 'A')
+                         ~ ('^A0*' || number || '$')
+               ))
+    ), ordered AS (
+        SELECT g.*, lag(end_stop_id) OVER w AS previous_end,
+               lag(sequence_order) OVER w AS previous_order
+        FROM route_segment_geometries g
+        WHERE route_id IN (SELECT route_id FROM candidates)
+        WINDOW w AS (PARTITION BY route_id ORDER BY sequence_order)
+    ), segments AS MATERIALIZED (
+        SELECT ordered.*, count(*) FILTER (
+            WHERE start_stop_id IS DISTINCT FROM previous_end
+               OR sequence_order <> previous_order + 1
+        ) OVER (PARTITION BY route_id ORDER BY sequence_order) AS connected_part
+        FROM ordered
+    ), spans AS (
+        SELECT DISTINCT ON (c.feature_id) c.feature_id, c.route_id,
+               a.sequence_order AS first_segment, b.sequence_order AS last_segment
+        FROM candidates c
+        JOIN segments a ON a.route_id = c.route_id
+        JOIN stops origin ON origin.id = a.start_stop_id
+        JOIN segments b ON b.route_id = c.route_id AND b.connected_part = a.connected_part
+                       AND b.sequence_order >= a.sequence_order
+        JOIN stops dest ON dest.id = b.end_stop_id
+        WHERE ST_DWithin(origin.geom, c.boarding, 80)
+          AND ST_DWithin(dest.geom, c.alighting, 80)
+        ORDER BY c.feature_id,
+                 ST_Distance(origin.geom, c.boarding) + ST_Distance(dest.geom, c.alighting),
+                 c.alternate_mode, b.sequence_order - a.sequence_order, c.route_id, a.sequence_order
     )
-    SELECT l.feature_id, l.point_order, l.start_id IS NULL AS missing_stop, s.route_name, s.geojson
-    FROM legs l
-    LEFT JOIN segments s ON s.start_stop_id = l.start_id AND s.end_stop_id = l.end_id
-    WHERE l.start_id IS NULL OR l.start_id <> l.end_id
-    ORDER BY l.feature_id, l.point_order, s.id
+    SELECT spans.feature_id, ST_AsGeoJSON(s.geom::geometry, 6) AS geojson
+    FROM spans JOIN segments s ON s.route_id = spans.route_id
+      AND s.sequence_order BETWEEN first_segment AND last_segment
+    ORDER BY spans.feature_id, s.sequence_order
 """)
 
 
 async def use_route_specific_bus_geometry(
     collections: list[dict[str, Any]], db: AsyncSession,
 ) -> None:
-    features = []
-    points = []
+    transit_features = set()
+    geometries = []
+    rides = []
     for collection in collections:
         for feature in collection.get("features", []):
-            props = feature.get("properties", {})
+            props = feature["properties"]
             number = props.get("route_number")
-            if (
-                props.get("transport_mode") != "bus"
-                or str(props.get("mode", "")).lower() not in {"bus", "minibus", "marshrutka"}
-                or number not in LVIV_VALID_TRANSIT_ROUTE_NUMBERS["bus"]
-            ):
+            mode = str(props.get("mode", "")).lower()
+            if props.get("transport_mode") != "bus" or props.get("line_style") == "dashed":
                 continue
-            geometry = feature.get("geometry", {})
-            coords = geometry.get("coordinates", [])
+            transit_features.add(id(feature))
+            if not number:
+                continue
+            mode = _transit_mode(mode)
+            # A fallback itinerary may contain a line outside the scheduling allowlist.
+            # Match its actual segments too, using the same direction and stop checks.
+            number = route_number_key(number)
+            if not number:
+                continue
+            geometry = feature["geometry"]
+            coords = geometry["coordinates"]
             if len(coords) < 2:
                 continue
-            feature_id = len(features)
-            features.append((geometry, number))
-            points.extend(
-                {"feature_id": feature_id, "point_order": order, "lon": lon, "lat": lat}
-                for order, (lon, lat) in enumerate(coords)
-            )
-    if not points:
-        return
-
-    result = await db.execute(_BUS_GEOMETRY_SQL, {"points": json.dumps(points)})
-    legs = defaultdict(dict)
-    missing_stops = set()
-    for row in result.mappings():
-        feature_id = row["feature_id"]
-        if row["missing_stop"]:
-            missing_stops.add(feature_id)
-            continue
-        matches = legs[feature_id].setdefault(row["point_order"], {})
-        if row["route_name"]:
-            matches.setdefault(_database_route_number(row["route_name"]), row["geojson"])
-
-    for feature_id, (geometry, number) in enumerate(features):
-        if feature_id in missing_stops:
-            continue
-        coordinates = []
-        for matches in legs[feature_id].values():
-            shape = matches.get(number)
-            if not shape:
-                break
-            if isinstance(shape, str):
-                shape = json.loads(shape)
-            if shape.get("type") != "LineString":
-                break
-            for lon, lat in shape["coordinates"]:
-                point = [float(lon), float(lat)]
-                if not coordinates or coordinates[-1] != point:
-                    coordinates.append(point)
-        else:
-            if len(coordinates) >= 2:
-                geometry["coordinates"] = coordinates
+            rides.append(dict(feature_id=len(geometries), number=number, mode=mode,
+                              lon1=coords[0][0], lat1=coords[0][1],
+                              lon2=coords[-1][0], lat2=coords[-1][1]))
+            geometries.append(feature)
+    rows = ()
+    if rides:
+        result = await db.execute(_BUS_GEOMETRY_SQL, {"rides": json.dumps(rides)})
+        rows = result.mappings()
+    paths = {}
+    for row in rows:
+        points = json.loads(row["geojson"])["coordinates"]
+        path = paths.setdefault(row["feature_id"], [])
+        for point in points:
+            if not path or point != path[-1]:
+                path.append(point)
+    for feature_id, path in paths.items():
+        if len(path) >= 2:
+            feature = geometries[feature_id]
+            feature["geometry"]["coordinates"] = path
+            feature["properties"]["geometry_source"] = "gtfs"
+            transit_features.discard(id(feature))
+    for collection in collections:
+        collection["features"] = [f for f in collection["features"] if id(f) not in transit_features]
 
 
 def _route_departure_times() -> list[datetime]:

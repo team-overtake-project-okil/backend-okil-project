@@ -9,7 +9,8 @@ from pydantic import ValidationError
 from sqlalchemy import String, cast, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.category_narratives.service import fetch_hexagon_explanations
+from app.category_narratives.repository import fetch_type_accessibility_many
+from app.category_narratives.service import fetch_hexagon_explanations, generate_explanations, prepare_category_data
 from app.anchor_routes import PALETTE, style_anchor_routes
 from app.config import settings
 from app.database import get_async_db
@@ -157,6 +158,7 @@ async def compare_hexagons(
             logger.warning("Comparison route unavailable (%s)", type(exc).__name__)
             return {"type": "FeatureCollection", "features": []}
 
+    route_groups = {}
     for index, anchor in enumerate(anchors):
         scores = {}
         if enabled:
@@ -167,18 +169,24 @@ async def compare_hexagons(
         scores_by_anchor.append(scores)
         if enabled and (selected is None or selected == index):
             collections = await asyncio.gather(*(fetch_route(i, destinations[index]) for i in ids))
-            await use_route_specific_bus_geometry(collections, db)
-            for feature in style_anchor_routes(collections, colors)["features"]:
-                source = feature["properties"]["anchor_index"]
-                feature["properties"]["anchor_index"] = index
-                routes[source]["features"].append(feature)
+            route_groups[index] = collections
 
+    await use_route_specific_bus_geometry([c for group in route_groups.values() for c in group], db)
+    for index, collections in route_groups.items():
+        for feature in style_anchor_routes(collections, colors)["features"]:
+            source = feature["properties"]["anchor_index"]
+            feature["properties"]["anchor_index"] = index
+            routes[source]["features"].append(feature)
+
+    facts = {i: [] for i in ids}
+    for fact in await fetch_type_accessibility_many(db, ids):
+        facts[fact["h3_id"]].append(fact)
     assessments = []
     for h3_id, collection in zip(ids, routes):
         available = all(h3_id in scores for scores in scores_by_anchor)
         mobility = combine_anchor_scores([h3_id], anchors, scores_by_anchor)[h3_id] if available else 0
         effective = weights if available else weights.model_copy(update={"mobility": 0.0})
-        item = await _assessment(db, {**rows[h3_id], "mobility": mobility}, effective, collection)
+        item = await _assessment(db, {**rows[h3_id], "mobility": mobility}, effective, collection, facts[h3_id])
         item["mobility_scores"] = [
             round_final(scores[h3_id]) if h3_id in scores else None for scores in scores_by_anchor
         ]
@@ -239,15 +247,6 @@ async def get_hexagon(
         and settings.TRAVELTIME_API_KEY
         and settings.TRAVELTIME_APP_ID
     ):
-        result = await db.execute(
-            select(
-                HexTable.geom.cast(Geometry).ST_Y().label("lat"),
-                HexTable.geom.cast(Geometry).ST_X().label("lon"),
-            ).where(cast(HexTable.h3_id, String) == h3_id)
-        )
-        row = result.mappings().first()
-        if row is None:
-            raise HTTPException(status_code=404, detail="Hexagon not found")
         try:
             destinations = [(lat, lon) for lat, lon, _ in anchors] if anchors else [LVIV_CENTER]
 
@@ -255,7 +254,7 @@ async def get_hexagon(
                 collections = []
                 for destination in destinations:
                     route_result = await get_traveltime_routes(
-                        h3_id, (float(row["lat"]), float(row["lon"])), transportation, destination,
+                        h3_id, (float(hexagon["lat"]), float(hexagon["lon"])), transportation, destination,
                     )
                     collections.append(route_result["routes"])
                 return collections
@@ -274,9 +273,12 @@ async def get_hexagon(
     return await _assessment(db, hexagon, weights, routes)
 
 
-async def _assessment(db, hexagon, weights, routes):
+async def _assessment(db, hexagon, weights, routes, facts=None):
     user_weights = weights.model_dump()
-    explanations = await fetch_hexagon_explanations(db, hexagon, user_weights)
+    if facts is None:
+        explanations = await fetch_hexagon_explanations(db, hexagon, user_weights)
+    else:
+        explanations = generate_explanations(prepare_category_data(hexagon, facts, user_weights))
     categories = [
         {**rating, **explanations[rating["category"]]}
         for rating in calculate_category_ratings(hexagon, user_weights)

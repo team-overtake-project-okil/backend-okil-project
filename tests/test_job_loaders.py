@@ -22,7 +22,7 @@ def gtfs_archive(tmp_path):
     archive = tmp_path / "transport.zip"
     files = {
         "stops.txt": "stop_id,stop_name,stop_lat,stop_lon\na,First,49.84,24.03\nb,Second,49.85,24.04\n",
-        "routes.txt": "route_id,route_short_name\nr,1\n",
+        "routes.txt": "route_id,route_short_name,route_type\nr,1,0\n",
         "trips.txt": "route_id,trip_id,direction_id\nr,t,0\n",
         "stop_times.txt": "trip_id,stop_id,stop_sequence\nt,a,1\nt,b,2\n",
     }
@@ -62,6 +62,7 @@ def test_hexagon_and_gtfs_inserts_match_current_schema(jobs, gtfs_archive, monke
     session.__aenter__.return_value = session
     session.begin = Mock(return_value=AsyncMock())
     session.execute.side_effect = execute
+    session.scalar.return_value = False
     monkeypatch.setattr(jobs.gtfs, "async_session_maker", Mock(return_value=session))
     asyncio.run(jobs.gtfs.main(gtfs_archive))
     inserted_tables = [statement.table.name for statement in statements if statement.is_insert]

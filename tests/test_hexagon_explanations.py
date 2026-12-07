@@ -140,7 +140,6 @@ def test_detail_endpoint_returns_only_explanation_and_stored_rating(api, monkeyp
     monkeypatch.setattr(job, "get_distance_meters", unexpected_calculation)
     db.execute.side_effect = [
         result(first=snapshot()),
-        result(first={"lat": 49.84, "lon": 24.03}),
         result(rows()),
     ]
     status, body = asyncio.run(request(app, "/hexagons/891e7688377ffff", b"weight_daily=0&weight_mobility=0"))
@@ -152,9 +151,9 @@ def test_detail_endpoint_returns_only_explanation_and_stored_rating(api, monkeyp
     assert set(daily) == {"category", "score", "enabled", "weight", "adjusted_score", "explanation"}
     assert "за 150 м" in daily["explanation"]
     assert all(item["explanation"] for item in body["categories"])
-    assert db.execute.await_count == 3
-    sql_call = db.execute.await_args_list[2]
-    assert sql_call.args[1]["h3_id"] == snapshot()["h3_id"]
+    assert db.execute.await_count == 2
+    sql_call = db.execute.await_args_list[1]
+    assert sql_call.args[1]["hex_ids"] == [snapshot()["h3_id"]]
     sql = str(sql_call.args[0])
     assert "stop_route_connectable" not in sql
     assert "radius_of_influence_2" not in sql
@@ -187,7 +186,7 @@ def test_park_count_uses_imported_park_id_instead_of_name():
     db = Mock(execute=AsyncMock(return_value=result()))
     asyncio.run(fetch_type_accessibility(db, "891e7688377ffff"))
     sql = str(db.execute.await_args.args[0])
-    objects = sql.split("objects AS (", 1)[1].split(")\n        SELECT pt.type", 1)[0]
+    objects = sql.split("objects AS (", 1)[1].split("\n        )\n", 1)[0]
     # Execute the entity-key projection with fixture rows. SQLite supplies the
     # regex functions here so the test can run without a PostGIS database.
     objects = objects.replace("external_id ~ ", "external_id REGEXP ")
