@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     CHAT_SESSION_TTL_SECONDS: PositiveInt = 1800
     CHAT_PRELOAD_AI: bool = False
     SERPAPI_KEYS: str = ""
+    GEOAPIFY_API_KEY: SecretStr = SecretStr("")
     GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "openai/gpt-oss-20b"
     CLOUDFLARE_ACCOUNT_ID: str = ""

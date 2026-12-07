@@ -4,9 +4,9 @@
 Джерело: Neon, проєкт `okil`, база `okil_new_db`, гілка `production`,
 перевірено 2026-11-06. Таблицю та дані БД не змінювали.
 
-У `config.py` підтримуються всі 25 кодів із таблиці. `bank_atm` названо
+У `config.py` підтримуються усі 28 кодів із таблиці. `bank_atm` названо
 «Банки та банкомати», оскільки в ньому є обидва різновиди об’єктів.
-Припущені коди `atm`, `entertainment`, `swimming_pool` прибрано.
+Припущені коди `atm` та `swimming_pool` не використовуються; до `enjoyment` входять `entertainment`, `park` і `theater`.
 
 Для пояснення потрібен тільки `radius_of_influence_1`: це радіус
 максимального дистанційного бала і підрахунку кількості. Він читається
@@ -22,9 +22,12 @@
 | daily | post_office | 250 |
 | daily | supermarket | 300 |
 | enjoyment | cinema | 600 |
+| enjoyment | entertainment | 600 |
 | enjoyment | mall | 600 |
 | enjoyment | museum | 600 |
+| enjoyment | park | 300 |
 | enjoyment | playground | 150 |
+| enjoyment | theater | 600 |
 | food | bakery | 200 |
 | food | cafe | 450 |
 | food | coffee_shop | 200 |

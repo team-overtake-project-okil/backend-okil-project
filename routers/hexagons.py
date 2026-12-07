@@ -45,7 +45,9 @@ async def get_hexagons(
     return await rate_all_hexagons(db, weights, transportation, anchor_lat, anchor_lon, weight)
 
 
-async def rate_all_hexagons(db, weights, transportation="bus", anchor_lat=None, anchor_lon=None, weight=None):
+async def rate_all_hexagons(
+    db, weights, transportation="bus", anchor_lat=None, anchor_lon=None, weight=None, *, category: str | None = None,
+):
     if not settings.EXTERNAL_TRANSPORT_ENABLED:
         weights = weights.model_copy(update={"mobility": 0.0})
     hexagons = await fetch_hexagons(db)
@@ -61,7 +63,8 @@ async def rate_all_hexagons(db, weights, transportation="bus", anchor_lat=None, 
             for lat, lon, anchor_weight in zip(anchor_lat, anchor_lon, anchor_weights)
         ]
     mobility_scores = {}
-    if weights.mobility > 0:
+    needs_mobility = (weights.mobility > 0 if category is None else category == "mobility")
+    if needs_mobility and settings.EXTERNAL_TRANSPORT_ENABLED:
         try:
             mobility_scores = await get_mobility_scores(
                 [str(hexagon["h3_id"]) for hexagon in hexagons], transportation, anchors
@@ -73,6 +76,13 @@ async def rate_all_hexagons(db, weights, transportation="bus", anchor_lat=None, 
         except (RuntimeError, httpx.HTTPError) as exc:
             logger.warning("Mobility scoring unavailable (%s); excluding mobility", type(exc).__name__)
             weights = weights.model_copy(update={"mobility": 0.0})
+
+    if category is not None:
+        scores = (
+            (hexagon["h3_id"], mobility_scores.get(str(hexagon["h3_id"])) if category == "mobility" else hexagon.get(category))
+            for hexagon in hexagons
+        )
+        return [{"h3_id": h3_id, "category_score": round_final(score)} for h3_id, score in scores if score is not None]
 
     user_weights = weights.model_dump()
     return [
@@ -231,7 +241,21 @@ async def get_hexagon(
             transport_available = False
 
     routes = {"type": "FeatureCollection", "features": []}
-    if transport_available and settings.TRAVELTIME_API_KEY and settings.TRAVELTIME_APP_ID:
+    if (
+        transport_available
+        and (anchors or weights.mobility > 0)
+        and settings.TRAVELTIME_API_KEY
+        and settings.TRAVELTIME_APP_ID
+    ):
+        result = await db.execute(
+            select(
+                HexTable.geom.cast(Geometry).ST_Y().label("lat"),
+                HexTable.geom.cast(Geometry).ST_X().label("lon"),
+            ).where(cast(HexTable.h3_id, String) == h3_id)
+        )
+        row = result.mappings().first()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Hexagon not found")
         try:
             destinations = [(lat, lon) for lat, lon, _ in anchors] if anchors else [LVIV_CENTER]
 

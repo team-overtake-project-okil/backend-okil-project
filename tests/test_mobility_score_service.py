@@ -135,8 +135,8 @@ def test_route_allowlist_respects_transit_kind():
     assert route_service._is_valid_transit_route(route("tram", "7"))
     assert not route_service._is_valid_transit_route(route("minibus", "7"))
     assert route_service._is_valid_transit_route(route("trolleybus", "27"))
-    assert not route_service._is_valid_transit_route(route("trolleybus", "21"))
     assert route_service._is_valid_transit_route(route("minibus", "27"))
+    assert not route_service._is_valid_transit_route(route("trolleybus", "7"))
     assert not route_service._is_valid_transit_route(route("bus", "80"))
 
 

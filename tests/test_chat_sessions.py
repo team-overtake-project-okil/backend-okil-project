@@ -11,7 +11,7 @@ import pytest
 fakeredis = pytest.importorskip("fakeredis", reason="Install tests/requirements-chat.txt")
 
 from app import chat_sessions
-from app.chat_sessions import MAX_HISTORY_TURNS, ChatSessionError, ChatSessionStore
+from app.chat_sessions import ChatSessionError, ChatSessionStore
 
 TTL = 1800
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -123,15 +123,14 @@ def test_history_keeps_turn_order(redis_server):
     run_with_store(redis_server, scenario)
 
 
-def test_history_is_limited_to_the_most_recent_turns(redis_server):
+def test_legacy_session_at_or_above_limit_keeps_its_history(redis_server):
     async def scenario(store):
         token = await store.create()
-        for index in range(MAX_HISTORY_TURNS + 5):
-            await finish(store, token, f"req_{index}", f"Питання {index}")
-        history = await store.history(token)
-        assert len(history) == MAX_HISTORY_TURNS
-        assert history[0]["requestId"] == "req_5"
-        assert history[-1]["requestId"] == f"req_{MAX_HISTORY_TURNS + 4}"
+        history = [turn(f"req_{index}") for index in range(20)]
+        await store.redis.set(key_for(token), json.dumps({"history": history, "pending": None}), ex=TTL)
+
+        assert await error_code(store.begin(token, "new", "?", "attempt", 60)) == "session_limit_reached"
+        assert await store.snapshot(token) == {"history": history, "pending": None}
 
     run_with_store(redis_server, scenario)
 

@@ -1,10 +1,12 @@
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from contextlib import nullcontext
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from sqlalchemy.exc import DBAPIError
 
-from app import ai_assistant
+from app import ai_assistant, hex_addresses
 from app.ai_assistant import (
     GROQ_CHAT_COMPLETIONS_URL,
     MAX_COMPLETION_TOKENS,
@@ -33,6 +35,8 @@ class FakeResult:
 
 
 class FakeDatabase:
+    bind = None
+
     def __init__(self, results):
         self._results = iter(results)
         self.statements = []
@@ -124,6 +128,21 @@ def test_get_poi_information_reads_points_and_stops():
         assert "hex_table.geom" in sql
 
 
+def test_poi_provider_context_prioritizes_named_and_nearby_places():
+    objects = [
+        {"name": f"Кафе {i}", "category_name": "Їжа", "type_name": "Кафе", "distance_m": i}
+        for i in range(1, 40)
+    ]
+    nearest = {"name": "Здорова родина", "category_name": "Щоденні потреби", "type_name": "Аптеки", "distance_m": 40}
+    requested = {**nearest, "name": "Аптека Івасюка", "distance_m": 50}
+    context = {"objects": [*objects, nearest, requested], "total_returned": 41}
+    examples = ai_assistant.model_poi_context(context, "Яка найближча аптека? Чи є Аптека Івасюка?")["objects"]
+
+    assert requested in examples
+    assert nearest in examples
+    assert len(examples) == ai_assistant.MAX_POI_EXAMPLES
+
+
 def test_format_poi_answer_reports_no_stops_when_database_has_none():
     answer = format_poi_answer(
         {
@@ -193,7 +212,7 @@ def test_project_definition_uses_verified_overview_without_db_or_groq(question):
     assert "за власними пріоритетами" in result
 
 
-def test_project_methodology_question_passes_retrieved_text_to_groq():
+def test_project_methodology_question_passes_retrieved_text_to_groq(monkeypatch):
     class Client:
         async def answer(self, question, intent, context):
             assert intent is Intent.PROJECT_INFO
@@ -201,12 +220,66 @@ def test_project_methodology_question_passes_retrieved_text_to_groq():
             return "Пояснення радіусів"
 
     db = FakeDatabase([FakeResult([{"text": "Перший радіус дає максимальний бал типу."}])])
+    monkeypatch.setattr(ai_assistant, "AsyncSession", lambda *, bind: nullcontext(db))
     vector = [1.0] + [0.0] * (ai_assistant.EMBEDDING_DIMENSIONS - 1)
     result = asyncio.run(
         answer_intent(db, Client(), "Як працюють радіуси в Околі?", Intent.PROJECT_INFO,
                       query_embedding=vector)
     )
     assert result == "Пояснення радіусів"
+
+
+@pytest.mark.parametrize("rows", [[], [{"text": "Окіл охоплює Львів."}]])
+def test_ecology_criteria_question_uses_complete_scoring_catalog(rows, monkeypatch):
+    question = "Які критерії екології в проєкті OKIL?"
+    db = FakeDatabase([FakeResult(rows)])
+    monkeypatch.setattr(ai_assistant, "AsyncSession", lambda *, bind: nullcontext(db))
+    client = AsyncMock()
+    vector = [1.0] + [0.0] * (ai_assistant.EMBEDDING_DIMENSIONS - 1)
+
+    asyncio.run(answer_intent(db, client, question, Intent.PROJECT_INFO, query_embedding=vector))
+
+    client.answer.assert_awaited_once()
+    _, _, context = client.answer.await_args.args
+    catalog, *retrieved = context["knowledge_fragments"]
+    assert "Повний перелік" in catalog
+    assert all(name in catalog for name in ai_assistant.CATEGORY_NAMES.values())
+    assert "еколог" not in catalog.casefold()
+    assert retrieved == [row["text"] for row in rows]
+
+
+def test_hex_score_also_receives_relevant_vector_knowledge(monkeypatch):
+    expected_vector = [1.0] + [0.0] * (ai_assistant.EMBEDDING_DIMENSIONS - 1)
+    score_context = {"h3_id": "8928308280bffff", "overall_rating": 72, "categories": []}
+
+    async def get_hex_information(db, h3_id):
+        assert h3_id == score_context["h3_id"]
+        return dict(score_context)
+
+    async def get_knowledge_fragments(db, vector):
+        assert vector == expected_vector
+        return ["Нульовий бал активної категорії може знизити загальну оцінку."]
+
+    class Client:
+        async def answer(self, question, intent, context):
+            assert intent is Intent.HEX_SCORE
+            assert context["overall_rating"] == 72
+            assert context["knowledge_fragments"] == [
+                "Нульовий бал активної категорії може знизити загальну оцінку."
+            ]
+            return "Оцінка з поясненням"
+
+    monkeypatch.setattr(ai_assistant, "AsyncSession", lambda *, bind: nullcontext(None))
+    monkeypatch.setattr(ai_assistant, "get_hex_information", get_hex_information)
+    monkeypatch.setattr(ai_assistant, "get_knowledge_fragments", get_knowledge_fragments)
+    result = asyncio.run(
+        answer_intent(
+            FakeDatabase([]), Client(), "Чому така оцінка?", Intent.HEX_SCORE,
+            score_context["h3_id"], query_embedding=expected_vector,
+        )
+    )
+
+    assert result == "Оцінка з поясненням"
 
 
 def test_project_info_without_matching_knowledge_skips_groq(monkeypatch):
@@ -216,8 +289,34 @@ def test_project_info_without_matching_knowledge_skips_groq(monkeypatch):
 
     monkeypatch.setattr(ai_assistant, "create_embedder", lambda: embed)
     db = FakeDatabase([FakeResult([])])
+    monkeypatch.setattr(ai_assistant, "AsyncSession", lambda *, bind: nullcontext(db))
     result = asyncio.run(answer_intent(db, object(), "Який бюджет Околу?", Intent.PROJECT_INFO))
     assert result == ai_assistant.PROJECT_KNOWLEDGE_MISSING
+
+
+@pytest.mark.parametrize("intent,service,context", [
+    (Intent.HEX_SCORE, "get_hex_information", {"overall_rating": 72}),
+    (Intent.POI, "get_poi_information", {"objects": [{"name": "Школа"}]}),
+    (Intent.TRANSIT_LINES, "get_transit_lines_information", {"routes": ["3А"]}),
+])
+def test_failed_vector_query_keeps_structured_answer(monkeypatch, intent, service, context):
+    primary_db = FakeDatabase([])
+    lookup_db = FakeDatabase([])
+    structured = AsyncMock(return_value=context)
+    search = AsyncMock(side_effect=DBAPIError(None, None, RuntimeError(), connection_invalidated=True))
+    client = Mock(answer=AsyncMock(return_value="Відповідь"))
+    monkeypatch.setattr(ai_assistant, "AsyncSession", lambda *, bind: nullcontext(lookup_db))
+    monkeypatch.setattr(ai_assistant, service, structured)
+    monkeypatch.setattr(ai_assistant, "get_knowledge_fragments", search)
+
+    cell = "8928308280bffff"
+    vector = [1.0] + [0.0] * (ai_assistant.EMBEDDING_DIMENSIONS - 1)
+    result = asyncio.run(answer_intent(primary_db, client, "Запит", intent, cell, query_embedding=vector))
+
+    assert result == "Відповідь"
+    structured.assert_awaited_once_with(primary_db, cell)
+    search.assert_awaited_once_with(lookup_db, vector)
+    assert client.answer.await_args.args[2] == {**context, "knowledge_fragments": []}
 
 
 def test_groq_sends_context_and_returns_answer(monkeypatch):
@@ -265,6 +364,65 @@ def test_groq_sends_context_and_returns_answer(monkeypatch):
     assert body["model"] == "test-model"
     assert body["max_completion_tokens"] == MAX_COMPLETION_TOKENS
     assert "8928308280bffff" in body["messages"][1]["content"]
+
+
+def test_groq_uses_readable_format_instructions_only_for_hex_comparisons(monkeypatch):
+    groq = GroqClient("test-key", "test-model")
+    complete = AsyncMock(return_value="Поточна ділянка має на 10 балів вищу оцінку комфорту.")
+    monkeypatch.setattr(groq, "_complete", complete)
+    history = [{
+        "requestId": "previous",
+        "question": "Порівняй дві ділянки",
+        "answer": "Ключові факти: Previous hex, overall_rating = 81",
+    }]
+    facts = {"current_hex": {"overall_rating": 91}, "previous_hex": {"overall_rating": 81}}
+
+    asyncio.run(groq.answer("Яка різниця?", Intent.COMPARE_HEXAGONS, facts, history=history))
+    messages = complete.await_args.args[0]["messages"]
+    assert messages[0] == {
+        "role": "system",
+        "content": ai_assistant.SYSTEM_PROMPT + "\n" + ai_assistant.HEX_COMPARISON_FORMAT,
+    }
+    assert messages[2] == {"role": "assistant", "content": history[0]["answer"]}
+    assert json.loads(messages[-1]["content"].split("Факти для відповіді:\n", 1)[1]) == {
+        "Поточна або перша ділянка": {"Загальна оцінка зі 100": 91},
+        "Попередня або друга ділянка": {"Загальна оцінка зі 100": 81},
+    }
+
+    asyncio.run(groq.answer("Який тут бал?", Intent.HEX_SCORE, facts["current_hex"]))
+    assert complete.await_args.args[0]["messages"][0]["content"] == ai_assistant.SYSTEM_PROMPT
+
+
+def test_groq_receives_ukrainian_category_labels_and_no_fake_mobility_score(monkeypatch):
+    groq = GroqClient("test-key", "test-model")
+    complete = AsyncMock(return_value="Загальна оцінка — 92 зі 100.")
+    monkeypatch.setattr(groq, "_complete", complete)
+    data = {
+        "overall_rating": 92,
+        "categories": [
+            {"category": "health", "score": 95, "enabled": True, "weight": 0.2, "explanation": "Поруч є поліклініка."},
+            {"category": "study", "score": 77, "enabled": True},
+            {"category": "sport", "score": 79, "enabled": False},
+            {"category": "mobility", "score": 0, "enabled": False, "weight": 0, "explanation": "Нульова оцінка."},
+        ],
+    }
+
+    asyncio.run(groq.answer("Розкажи про загальну оцінку гекса", Intent.HEX_SCORE, data))
+
+    messages = complete.await_args.args[0]["messages"]
+    facts = json.loads(messages[-1]["content"].split("Факти для відповіді:\n", 1)[1])
+    assert facts == {
+        "Загальна оцінка зі 100": 92,
+        "Категорії": [
+            {"Назва": "Здоров’я", "Бал зі 100": 95, "Нормалізована вага": 0.2, "Пояснення": "Поруч є поліклініка."},
+            {"Назва": "Освіта", "Бал зі 100": 77},
+            {"Назва": "Спорт", "Бал зі 100": 79, "Участь у загальній оцінці": "Не враховується"},
+            {"Назва": "Мобільність", "Участь у загальній оцінці": "Не враховується"},
+        ],
+    }
+    assert data["categories"][-1]["score"] == 0
+    assert "зваженим геометричним середнім" in messages[0]["content"]
+    assert "enabled" not in messages[0]["content"] + messages[-1]["content"]
 
 
 def test_groq_prompt_limits_poi_answer_to_database_rows(monkeypatch):
@@ -316,6 +474,37 @@ def test_groq_prompt_limits_poi_answer_to_database_rows(monkeypatch):
     assert "Inside Dental Center" in user_message
 
 
+def test_groq_limits_dense_poi_context_and_preserves_chat_history(monkeypatch):
+    complete = AsyncMock(return_value="Огляд ділянки")
+    groq = GroqClient("test-key", "test-model")
+    monkeypatch.setattr(groq, "_complete", complete)
+    park = {"name": "Парк", "category_name": "Дозвілля", "type_name": "Парки"}
+    pharmacies = [
+        {"name": f"Аптека {number}", "category_name": "Здоров’я", "type_name": "Аптеки"}
+        for number in range(100)
+    ]
+    context = {"objects": [*pharmacies, park], "total_objects_returned": 101, "truncated": False}
+    history = [{"requestId": "previous", "question": "Що тут є?", "answer": "Тут є аптеки."}]
+
+    asyncio.run(groq.answer("Дай огляд ділянки", Intent.HEX_OVERVIEW, context, history=history))
+
+    messages = complete.await_args.args[0]["messages"]
+    assert messages[1:3] == [
+        {"role": "user", "content": history[0]["question"]},
+        {"role": "assistant", "content": history[0]["answer"]},
+    ]
+    facts = json.loads(messages[-1]["content"].split("Факти для відповіді:\n", 1)[1])
+    assert facts["truncated"] is True
+    assert len(facts["objects"]) == ai_assistant.MAX_POI_EXAMPLES
+    assert park in facts["objects"]
+    assert facts["total_objects_returned"] == 101
+    assert facts["object_counts_by_type"] == [
+        {"category": "Здоров’я", "type": "Аптеки", "count": 100},
+        {"category": "Дозвілля", "type": "Парки", "count": 1},
+    ]
+    assert len(context["objects"]) == 101
+
+
 def test_groq_reports_rate_limit_without_fallback_models(monkeypatch):
     requested_models = []
 
@@ -353,6 +542,33 @@ def test_groq_reports_rate_limit_without_fallback_models(monkeypatch):
         )
 
     assert requested_models == ["test-model"]
+
+
+def test_groq_retries_a_short_rate_limit_with_the_same_prompt(monkeypatch):
+    refused = ai_assistant.httpx.Response(429, headers={"retry-after": "2"})
+    completed = ai_assistant.httpx.Response(200, json={"choices": [{"message": {"content": "Готово"}}]})
+    post_request = AsyncMock(side_effect=[refused, completed])
+    sleep = AsyncMock()
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        post = staticmethod(post_request)
+
+    monkeypatch.setattr(ai_assistant.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(ai_assistant.asyncio, "sleep", sleep)
+    client = GroqClient("test-key")
+
+    assert asyncio.run(client.answer("Поясни оцінку", Intent.HEX_SCORE, {})) == "Готово"
+    sleep.assert_awaited_once_with(3)
+    assert post_request.await_args_list[0] == post_request.await_args_list[1]
 
 
 def test_groq_does_not_return_incomplete_length_limited_answer(monkeypatch):
@@ -437,6 +653,7 @@ def test_answer_intent_does_not_call_model_for_unknown_hex(monkeypatch):
 
 
 def test_answer_intent_sends_database_pois_to_llm(monkeypatch):
+    monkeypatch.setattr(hex_addresses, "get_hex_addresses", AsyncMock(return_value={}))
     observed = {}
 
     async def get_poi_information(db, h3_id):
@@ -461,14 +678,16 @@ def test_answer_intent_sends_database_pois_to_llm(monkeypatch):
             return "Біля цього гекса є стоматологія Inside Dental Center."
 
     monkeypatch.setattr(ai_assistant, "get_poi_information", get_poi_information)
+    monkeypatch.setattr(ai_assistant, "get_knowledge_fragments", AsyncMock(return_value=[]))
 
     answer = asyncio.run(
         answer_intent(
-            object(),
+            FakeDatabase([]),
             FakeGroq(),
             "Які місця у цьому гексі?",
             Intent.POI,
             "891e76c6db3ffff",
+            query_embedding=[1.0] + [0.0] * (ai_assistant.EMBEDDING_DIMENSIONS - 1),
         )
     )
 
@@ -479,6 +698,7 @@ def test_answer_intent_sends_database_pois_to_llm(monkeypatch):
 
 
 def test_answer_intent_returns_empty_poi_result_without_calling_llm(monkeypatch):
+    monkeypatch.setattr(hex_addresses, "get_hex_addresses", AsyncMock(return_value={}))
     async def get_poi_information(db, h3_id):
         return {
             "h3_id": h3_id,
@@ -503,7 +723,8 @@ def test_answer_intent_returns_empty_poi_result_without_calling_llm(monkeypatch)
         )
     )
 
-    assert "не знайдено POI або зупинок" in answer
+    assert "не знайдено місць або зупинок" in answer
+    assert "/?hex=891e76c6db3ffff#map" in answer
 
 
 @pytest.mark.parametrize("payload, expected", [
@@ -540,7 +761,7 @@ def test_groq_next_prompt_uses_bounded_context_and_optional_json(monkeypatch, pa
     groq.last_used_model = "main-answer-model"
     result = asyncio.run(groq.next_prompt(
         "Що таке OKIL?", "а" * 9000, None,
-        ["old", "q1", "q2", "q3"], ["old", "s1", "s2", "s3"],
+        ["old", "q1", "q2", "q3"], ["old", "s1", "s2", "s3"], ["Які категорії оцінює OKIL?"],
     ))
     assert result == expected
     assert groq.last_used_model == "main-answer-model"
@@ -549,6 +770,7 @@ def test_groq_next_prompt_uses_bounded_context_and_optional_json(monkeypatch, pa
     assert body["max_completion_tokens"] == ai_assistant.NEXT_PROMPT_MAX_TOKENS
     assert json.loads(body["messages"][1]["content"]) == {
         "question": "Що таке OKIL?", "answer": "а" * 8000, "h3_id": None,
+        "allowed_questions": ["Які категорії оцінює OKIL?"],
         "recent_questions": ["q1", "q2", "q3"], "previous_suggestions": ["s1", "s2", "s3"],
     }
 
@@ -567,6 +789,35 @@ def test_simulated_weights_use_scoring_categories(question, changes, only):
     expected.update(changes)
 
     assert ai_assistant.extract_simulated_weights(question) == expected
+
+
+@pytest.mark.parametrize(("requested", "expected"), [("4", 4.0), ("0.5", 0.5), ("0,5", 0.5)])
+def test_simulated_numeric_weights_follow_the_requested_value(requested, expected):
+    weights = ai_assistant.extract_simulated_weights(f"Встанови вагу освіти {requested} у гексі")
+    assert weights["study"] == expected
+
+
+@pytest.mark.parametrize(("question", "study", "sport"), [
+    ("Встанови вагу освіти 4, а спорту 2 для цього гекса", 4.0, 2.0),
+    ("Встанови вагу освіти 0,5 та спорту 2.5", 0.5, 2.5),
+    ("Встанови вагу освіти й спорту 3", 3.0, 3.0),
+])
+def test_simulated_weights_associate_each_number_with_its_category(question, study, sport):
+    weights = ai_assistant.extract_simulated_weights(question)
+    assert weights["study"] == study
+    assert weights["sport"] == sport
+    assert weights["health"] == 1.0
+
+
+def test_textual_rank_priority_is_sent_to_the_database(monkeypatch):
+    rank = AsyncMock(return_value={"top_hexagons": []})
+    monkeypatch.setattr(ai_assistant, "get_top_hexagons_information", rank)
+    client = type("Client", (), {"answer": AsyncMock(return_value="Рейтинг")})()
+    asyncio.run(answer_intent(object(), client, "Покажи топ 10 гексів з пріоритетом на освіту", Intent.TOP_HEXAGONS))
+
+    _, options = rank.await_args
+    assert options["limit"] == 10
+    assert options["user_weights"]["study"] > options["user_weights"]["health"]
 
 
 def test_top_hexagons_uses_final_rating_for_every_candidate(monkeypatch):
@@ -592,6 +843,110 @@ def test_top_hexagons_uses_final_rating_for_every_candidate(monkeypatch):
     ))
     assert weighted["top_hexagons"][0]["overall_rating"] == 100
     assert weighted["top_hexagons"][0]["h3_id"] != "balanced"
+
+
+def test_nonzero_ranking_can_return_fewer_candidates_and_keeps_map_priorities(monkeypatch):
+    from routers import hexagons
+
+    rate = AsyncMock(return_value=[
+        {"h3_id": "891e7689c93ffff", "overall_rating": 0},
+        {"h3_id": "891e7689c1bffff", "overall_rating": 22},
+    ])
+    monkeypatch.setattr(hexagons, "rate_all_hexagons", rate)
+    monkeypatch.setattr(ai_assistant, "get_hex_addresses", AsyncMock(return_value={}))
+    client = type("Client", (), {"answer": AsyncMock(return_value="Рейтинг")})()
+    db = object()
+
+    answer = asyncio.run(answer_intent(
+        db, client, "Покажи 3 найгірші гекси з пріоритетом на освіту без нульових оцінок", Intent.TOP_HEXAGONS,
+    ))
+
+    assert rate.await_args.args[1].study > rate.await_args.args[1].health
+    assert "22/100" in answer
+    assert "0/100" not in answer
+    assert "Знайдено 1 із 3" in answer
+    client.answer.assert_not_awaited()
+
+    rate.return_value = [{"h3_id": "891e7689c93ffff", "overall_rating": 0}]
+    response = asyncio.run(answer_intent(db, client, "Покажи 3 найгірші гекси без нульових оцінок",
+                                         Intent.TOP_HEXAGONS))
+
+    assert "немає ділянок" in response
+    client.answer.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("condition", "expected_scores"), [
+    ("більшою за 35", [36]),
+    ("не менше ніж 35", [36, 35]),
+    ("нижчою за 35", [34]),
+    ("не вище за 35", [35, 34]),
+    ("> 34,5", [36, 35]),
+    ("≥ 35", [36, 35]),
+    ("<= 35", [35, 34]),
+    ("35", [35]),
+    ("рівно 35", [35]),
+    ("не дорівнює 35", [36, 34]),
+    ("від 34 до 35", [35, 34]),
+    ("між 35 і 36", [36, 35]),
+    ("35+", [36, 35]),
+])
+def test_rank_score_filter_applies_the_requested_boundary(monkeypatch, condition, expected_scores):
+    from routers import hexagons
+
+    from app.chat_dialogue import rank_score_filter
+
+    rate = AsyncMock(return_value=[{"overall_rating": item} for item in (35, 34, 36)])
+    monkeypatch.setattr(hexagons, "rate_all_hexagons", rate)
+
+    facts = asyncio.run(ai_assistant.get_top_hexagons_information(
+        object(), score_filter=rank_score_filter(f"Покажи найкращі гекси з оцінкою {condition}"),
+    ))
+
+    assert [row["overall_rating"] for row in facts["top_hexagons"]] == expected_scores
+
+
+def test_category_ranking_uses_category_scores_and_skips_missing_data(monkeypatch):
+    from routers import hexagons
+
+    monkeypatch.setattr(hexagons.settings, "EXTERNAL_TRANSPORT_ENABLED", False)
+    rows = [
+        {"h3_id": "a", "sport": 90},
+        {"h3_id": "b", "sport": 43},
+        {"h3_id": "c", "sport": 40},
+        {"h3_id": "d", "sport": 61},
+        {"h3_id": "missing", "sport": None},
+        {"h3_id": "zero", "sport": 0},
+    ]
+    from app.chat_dialogue import rank_score_filter
+
+    db = FakeDatabase([FakeResult(rows)])
+    facts = asyncio.run(ai_assistant.get_top_hexagons_information(
+        db, limit=3, worst=True, category="sport", user_weights={"sport": 0.0},
+        score_filter=rank_score_filter("з оцінкою від 40 до 60"),
+    ))
+
+    assert facts == {
+        "bottom_hexagons": [{"h3_id": "c", "category_score": 40}, {"h3_id": "b", "category_score": 43}],
+        "category_name": "Спорт",
+        "total_evaluated": 5,
+    }
+
+
+def test_mobility_ranking_keeps_a_real_zero_separate_from_missing_scores(monkeypatch):
+    from routers import hexagons
+
+    monkeypatch.setattr(hexagons.settings, "EXTERNAL_TRANSPORT_ENABLED", True)
+    mobility = AsyncMock(return_value={"a": 0, "b": 48.8})
+    monkeypatch.setattr(hexagons, "get_mobility_scores", mobility)
+    db = FakeDatabase([FakeResult([{"h3_id": cell} for cell in "abc"])])
+
+    result = asyncio.run(ai_assistant.get_top_hexagons_information(
+        db, worst=True, user_weights={"mobility": 0.0}, category="mobility",
+    ))
+
+    assert result["bottom_hexagons"] == [{"h3_id": "a", "category_score": 0}, {"h3_id": "b", "category_score": 49}]
+    assert result["total_evaluated"] == 2
+    mobility.assert_awaited_once()
 
 
 def test_infrastructure_gaps_use_all_point_and_stop_types(monkeypatch):
