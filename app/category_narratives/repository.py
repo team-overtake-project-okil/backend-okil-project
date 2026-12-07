@@ -16,7 +16,7 @@ ORIGIN = """SELECT ST_Y(geom::geometry) lat, ST_X(geom::geometry) lon
 
 async def fetch_type_accessibility(db, h3_id):
     # Count within r1, not within an unrelated larger search radius.
-    # For parks, deduplicate multiple grid points of the same park by name.
+    # For parks, strip the final grid-point index from the park importer ID.
     statement = text(f"""
         WITH origin AS ({ORIGIN}), configs AS (
             SELECT type, category, radius_of_influence_1 AS r1
@@ -24,15 +24,15 @@ async def fetch_type_accessibility(db, h3_id):
         ), objects AS (
             SELECT type, geom,
                    CASE
-                       WHEN type = 'park' THEN CASE
-                           WHEN name IS NOT NULL AND trim(name) <> '' THEN trim(name)
-                           ELSE id::text
-                       END
-                       ELSE id::text
+                       WHEN type = 'park'
+                            AND source = 'lviv_city_council_parks'
+                            AND external_id ~ '^park_[0-9a-f]{{12}}(_[0-9]+)?_[0-9]+$'
+                       THEN regexp_replace(external_id, '_[0-9]+$', '')
+                       ELSE CAST(id AS text)
                    END AS entity_key
             FROM points WHERE type <> 'gtfs_stop'
             UNION ALL
-            SELECT 'gtfs_stop' AS type, geom, id::text AS entity_key
+            SELECT 'gtfs_stop' AS type, geom, CAST(id AS text) AS entity_key
             FROM stops
         )
         SELECT pt.type, pt.category, pt.r1,
