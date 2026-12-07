@@ -1,9 +1,11 @@
 import asyncio
+import json
 import threading
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import h3
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -12,9 +14,10 @@ from starlette.websockets import WebSocketDisconnect
 
 fakeredis = pytest.importorskip("fakeredis", reason="Install tests/requirements-chat.txt")
 
-from app import chat_service
+from app import ai_assistant, chat_service, hex_addresses
 from app.chat_service import ChatReplyError
 from app.chat_sessions import ChatSessionError, ChatSessionStore
+from app.intent_classifier import Intent
 from routers import chat
 
 ORIGIN = "http://localhost:5173"
@@ -34,6 +37,8 @@ def client(monkeypatch):
     app.state.chat_sessions = store
     app.include_router(chat.router)
     monkeypatch.setattr(chat.settings, "CORS_ORIGINS", [ORIGIN])
+    monkeypatch.setattr(hex_addresses, "get_hex_addresses", AsyncMock(return_value={}))
+    monkeypatch.setattr(chat_service, "get_hex_addresses", AsyncMock(return_value={}))
     reply = AsyncMock(return_value="OKIL — відповідь AI на основі даних.")
     monkeypatch.setattr(chat, "generate_reply", reply)
     monkeypatch.setattr(chat, "generate_next_prompt", AsyncMock(return_value=None))
@@ -384,6 +389,361 @@ def test_disconnect_during_next_prompt_cancels_provider_and_releases_session(cli
         send(ws)
         accepted(ws)
         assert ws.receive_json()["text"] == reply.return_value
+
+def test_full_session_sends_all_history_to_groq_and_rejects_new_requests(client, monkeypatch):
+    http, _, _ = client
+    cell = "891e7688363ffff"
+    questions = [
+        f"Поясни, як розрахували загальну оцінку цієї ділянки з урахуванням категорії {number}?"
+        for number in range(1, 16)
+    ]
+    questions[0] = f"{questions[0]} {cell}"
+    answers = [f"Відповідь {number}" for number in range(1, 16)]
+    groq = ai_assistant.GroqClient("fixture-key", "fixture-model")
+    complete = AsyncMock(side_effect=[*answers, "Відповідь нового чату"])
+    monkeypatch.setattr(groq, "_complete", complete)
+    monkeypatch.setattr(ai_assistant, "get_hex_information", AsyncMock(return_value={"h3_id": cell, "rating": 79}))
+
+    async def parse_query(question):
+        part = SimpleNamespace(text=question, match=SimpleNamespace(intent=Intent.HEX_SCORE))
+        return SimpleNamespace(relevant_parts=[part], unrelated_parts=[])
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(execute=AsyncMock())
+
+    service = chat_service.ChatAIService(
+        SimpleNamespace(parse_query=parse_query), groq, ai_assistant.answer_intent, session
+    )
+    monkeypatch.setattr(chat_service, "_get_service", AsyncMock(return_value=service))
+    monkeypatch.setattr(chat, "generate_reply", chat_service.generate_reply)
+
+    with connect(http) as ws:
+        token = open_session(ws)["sessionToken"]
+        for number, (question, answer) in enumerate(zip(questions[:-1], answers[:-1]), 1):
+            request_id = f"req_{number}"
+            send(ws, request_id, question)
+            accepted(ws, request_id)
+            assert ws.receive_json()["text"] == answer
+
+    with connect(http) as ws:
+        assert len(open_session(ws, token)["history"]) == 14
+        send(ws, "req_15", questions[-1])
+        accepted(ws, "req_15")
+        assert ws.receive_json() == {"type": "answer.completed", "requestId": "req_15", "text": answers[-1]}
+
+        messages = complete.await_args.args[0]["messages"]
+        assert messages[0]["role"] == "system"
+        assert messages[1:-1] == [
+            message
+            for question, answer in zip(questions[:-1], answers[:-1])
+            for message in [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]
+        ]
+        assert messages[-1]["role"] == "user"
+        assert questions[-1] in messages[-1]["content"]
+        assert '"rating": 79' in messages[-1]["content"]
+        assert chat.generate_next_prompt.await_count == 14
+
+        send(ws, "req_16", "Ще одне питання")
+        error = ws.receive_json()
+        assert (error["type"], error["requestId"], error["code"]) == ("error", "req_16", "session_limit_reached")
+        restored = open_session(ws, token)["history"]
+        assert [(turn["question"], turn["answer"]) for turn in restored] == list(zip(questions, answers))
+
+        send(ws, "req_15", questions[-1])
+        assert ws.receive_json() == {"type": "message.accepted", "requestId": "req_15"}
+        assert ws.receive_json() == {"type": "answer.completed", "requestId": "req_15", "text": answers[-1]}
+        assert complete.await_count == 15
+
+        assert clear_session(ws, token)["deleted"] is True
+        assert open_session(ws)["history"] == []
+        send(ws, "new_1", questions[0])
+        accepted(ws, "new_1")
+        assert ws.receive_json()["text"] == "Відповідь нового чату"
+        assert [message["role"] for message in complete.await_args.args[0]["messages"]] == ["system", "user"]
+
+
+def test_named_hex_followups_use_the_named_cell_and_compare_both_central_scores(client, monkeypatch):
+    http, _, _ = client
+    named_cell = "891e7689c93ffff"
+    current_cell = "891e7689c1bffff"
+    scores = {
+        named_cell: {"h3_id": named_cell, "overall_rating": 93, "categories": [{"category": "health", "score": 99}]},
+        current_cell: {"h3_id": current_cell, "overall_rating": 93, "categories": [{"category": "health", "score": 97}]},
+    }
+
+    def attached(question, cell):
+        return f"Ділянка Львова (H3: {cell}). Оцінка комфорту: 1/100. Категорії: Здоров'я: 1/100.\n\n{question}"
+
+    def sent_facts(complete):
+        content = complete.await_args.args[0]["messages"][-1]["content"]
+        return json.loads(content.split("Факти для відповіді:\n", 1)[1])
+
+    def localized_score(cell, health):
+        return {
+            "Ділянка": cell, "Загальна оцінка зі 100": 93,
+            "Категорії": [{"Назва": "Здоров’я", "Бал зі 100": health}],
+        }
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(execute=AsyncMock())
+
+    groq = ai_assistant.GroqClient("fixture-key", "fixture-model")
+    complete = AsyncMock(return_value="Відповідь із даних БД")
+    classifier = SimpleNamespace(parse_query=AsyncMock(side_effect=AssertionError("Expected explicit routing")))
+    service = chat_service.ChatAIService(classifier, groq, ai_assistant.answer_intent, session)
+    monkeypatch.setattr(groq, "_complete", complete)
+    monkeypatch.setattr(ai_assistant, "get_hex_overview_information", AsyncMock(return_value=scores[named_cell]))
+    monkeypatch.setattr(ai_assistant, "get_hex_information", AsyncMock(side_effect=lambda db, cell: scores[cell]))
+    monkeypatch.setattr(chat_service, "_get_service", AsyncMock(return_value=service))
+    monkeypatch.setattr(chat, "generate_reply", chat_service.generate_reply)
+
+    with connect(http) as ws:
+        token = open_session(ws)["sessionToken"]
+        send(ws, "brief", attached("дай коротку довідку по цьому гексі назви його міхновських", named_cell))
+        accepted(ws, "brief")
+        assert ws.receive_json()["type"] == "answer.completed"
+        assert sent_facts(complete) == localized_score(named_cell, 99)
+
+    with connect(http) as ws:
+        history = open_session(ws, token)["history"]
+        assert history[0]["hexAlias"] == "міхновських"
+        assert history[0]["hexAliasId"] == named_cell
+
+        send(ws, "health", "розкажи що по здоров'ї в міхновських?")
+        accepted(ws, "health")
+        assert ws.receive_json()["type"] == "answer.completed"
+        assert sent_facts(complete) == localized_score(named_cell, 99)
+
+        send(ws, "recall", "пригадай гекс міхновських")
+        accepted(ws, "recall")
+        event = ws.receive_json()
+        assert event["type"] == "answer.completed"
+        assert named_cell in event["text"]
+        assert complete.await_count == 2
+
+        send(ws, "compare", attached(
+            "напиши порівняння цього гексу та гексу міхновських із мого попереднього запиту", current_cell
+        ))
+        accepted(ws, "compare")
+        assert ws.receive_json()["type"] == "answer.completed"
+        assert sent_facts(complete) == {
+            "Поточна або перша ділянка": localized_score(current_cell, 97),
+            "Попередня або друга ділянка": {**localized_score(named_cell, 99), "Назва в чаті": "міхновських"},
+        }
+        assert open_session(ws, token)["history"][-1]["activeIntent"] == "compare_hexagons"
+        messages = complete.await_args.args[0]["messages"]
+        assert messages[1]["content"] == history[0]["question"]
+        assert messages[2]["content"] == history[0]["answer"]
+
+
+def test_named_education_comparison_links_both_aliases_without_using_the_map_selection(client, monkeypatch):
+    http, _, _ = client
+    theater = "891e768830bffff"
+    church = "891e7688343ffff"
+    selected = "891e7689c77ffff"
+    addresses = {theater: "проспект Вʼячеслава Чорновола, 1", church: "Городоцька вулиця, 55"}
+    scores = {
+        theater: {"h3_id": theater, "overall_rating": 92, "categories": [{"category": "study", "score": 64}]},
+        church: {"h3_id": church, "overall_rating": 93, "categories": [{"category": "study", "score": 86}]},
+    }
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(execute=AsyncMock())
+
+    classifier = SimpleNamespace(parse_query=AsyncMock(side_effect=AssertionError("Expected explicit routing")))
+    model = SimpleNamespace(answer=AsyncMock(side_effect=AssertionError("Expected database-backed response")))
+    service = chat_service.ChatAIService(classifier, model, ai_assistant.answer_intent, session)
+    lookup = AsyncMock(side_effect=lambda db, cell: scores[cell])
+    monkeypatch.setattr(ai_assistant, "get_hex_information", lookup)
+    monkeypatch.setattr(ai_assistant, "get_neighborhood_information", AsyncMock(return_value={
+        "center_h3_id": theater, "center_hexagon": {"h3_id": theater, "overall_rating": 92, "study": 64},
+        "neighbor_hexagons": [],
+    }))
+    monkeypatch.setattr(hex_addresses, "get_hex_addresses", AsyncMock(return_value=addresses))
+    monkeypatch.setattr(chat_service, "get_hex_addresses", AsyncMock(return_value=addresses))
+    monkeypatch.setattr(chat_service, "_get_service", AsyncMock(return_value=service))
+    monkeypatch.setattr(chat, "generate_reply", chat_service.generate_reply)
+
+    with connect(http) as ws:
+        token = open_session(ws)["sessionToken"]
+        for request_id, cell, question in [
+            ("theater", theater, 'цей гекс під назвою "Театр"'),
+            ("church", church, "цей гекс назви Церква"),
+            ("compare", selected, "де вища оцінка за освітою церква чи театр?"),
+        ]:
+            send(ws, request_id, (
+                f"Ділянка Львова (H3: {cell}). Оцінка комфорту: 79/100. Категорії: Освіта: 71/100.\n\n{question}"
+            ))
+            accepted(ws, request_id)
+            event = ws.receive_json()
+            assert event["type"] == "answer.completed"
+        history = open_session(ws, token)["history"]
+
+    assert [(item["hexAlias"], item["hexAliasId"]) for item in history[:2]] == [("Театр", theater), ("Церква", church)]
+    assert history[-1]["activeIntent"] == "compare_hexagons"
+    assert history[-1]["activeHexId"] == church
+    answer = event["text"]
+    assert f"[«Церква» · {addresses[church]}](/?hex={church}#map) — **86/100**" in answer
+    assert f"[«Театр» · {addresses[theater]}](/?hex={theater}#map) — **64/100**" in answer
+    assert all(value not in answer for value in (selected, "79/100", "71/100", "92/100", "93/100"))
+    assert "**22**" in answer
+    assert [call.args[1] for call in lookup.await_args_list] == [church, theater]
+    model.answer.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("question", "expected_alias", "uses_model"), [
+    ('цей гекс під назвою "Театр"', "Театр", False),
+    ("Які оцінки мають сусідні гекси цієї ділянки?", None, False),
+    ("Окремо розкажи, які оцінки в сусідніх гексів навколо цього", None, False),
+    ("Поясни, які оцінки мають сусідні гекси цієї ділянки?", None, True),
+])
+def test_neighborhood_reply_keeps_all_confirmed_neighbors_without_technical_ids(
+    client, monkeypatch, question, expected_alias, uses_model,
+):
+    http, _, _ = client
+    cell = "891e768830bffff"
+    neighbors = [item for item in h3.grid_disk(cell, 1) if item != cell]
+    scores = [{"h3_id": item, "overall_rating": rating} for rating, item in enumerate(neighbors, 86)]
+    addresses = {item: f"Вулиця, {index}" for index, item in enumerate([cell, *neighbors], 1)}
+    monkeypatch.setattr(hex_addresses, "get_hex_addresses", AsyncMock(return_value=addresses))
+    lookup = AsyncMock(return_value={
+        "center_h3_id": cell, "center_hexagon": {"h3_id": cell, "overall_rating": 92, "study": 64},
+        "neighbor_hexagons": scores,
+    })
+    monkeypatch.setattr(ai_assistant, "get_neighborhood_information", lookup)
+
+    async def classify(text):
+        part = SimpleNamespace(text=text, match=SimpleNamespace(intent=Intent.HEX_SCORE))
+        return SimpleNamespace(relevant_parts=[part], unrelated_parts=[])
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(execute=AsyncMock())
+
+    model = SimpleNamespace(answer=AsyncMock(return_value=(
+        f"Коротко\n- **h3_id:** {cell}\n- **Загальна оцінка:** 92/100"
+    )))
+    service = chat_service.ChatAIService(SimpleNamespace(parse_query=classify), model, ai_assistant.answer_intent, session)
+    monkeypatch.setattr(chat_service, "_get_service", AsyncMock(return_value=service))
+    monkeypatch.setattr(chat, "generate_reply", chat_service.generate_reply)
+
+    with connect(http) as ws:
+        token = open_session(ws)["sessionToken"]
+        send(ws, "neighbors", (
+            f"Ділянка Львова (H3: {cell}). Оцінка комфорту: 92/100. Категорії: Спорт: 84/100.\n\n{question}"
+        ))
+        accepted(ws, "neighbors")
+        event = ws.receive_json()
+        assert event["type"] == "answer.completed"
+        saved = open_session(ws, token)["history"][-1]
+
+    answer = event["text"]
+    assert "h3_id" not in answer.casefold()
+    assert f"[{addresses[cell]}](/?hex={cell}#map)" in answer
+    assert "**Сусідні ділянки та їхні загальні оцінки**" in answer
+    for row in scores:
+        item = row["h3_id"]
+        assert f"[{addresses[item]}](/?hex={item}#map) — **{row['overall_rating']}/100**" in answer
+    assert saved["activeIntent"] == "neighborhood_context"
+    assert saved.get("hexAlias") == expected_alias
+    assert saved["answer"] == answer
+    assert lookup.await_args.args[1] == cell
+    if expected_alias:
+        assert "**Гекс «Театр» — 92/100**" in answer
+        assert "Освіта — 64/100" in answer
+        assert answer.count("(/?hex=") == 7
+    if uses_model:
+        model.answer.assert_awaited_once()
+    else:
+        model.answer.assert_not_awaited()
+        for neighbor in neighbors:
+            assert answer.count(f"/?hex={neighbor}#map") == 1
+
+
+@pytest.mark.parametrize(("question", "saved_question", "expected_scores", "category"), [
+    (
+        "назви 3 найгірші з рейтингом не 0",
+        "Покажи 3 найгірших гексів без нульових оцінок",
+        [12, 20, 35],
+        None,
+    ),
+    (
+        "назви найгірші гекси з оцінкою більшою за 35",
+        "Покажи 5 найгірших гексів з оцінкою понад 35",
+        [36, 41, 59, 65, 72],
+        None,
+    ),
+    (
+        "назви 3 найгірші гекси за спортом від 36 до 65",
+        "Покажи 3 найгірших гексів за спортом з оцінкою від 36 до 65",
+        [36, 41, 59],
+        "sport",
+    ),
+])
+def test_worst_rank_shows_only_matching_scores_with_addresses_or_map_locations(
+    client, monkeypatch, question, saved_question, expected_scores, category,
+):
+    from routers import hexagons
+
+    http, _, _ = client
+    score_key = "category_score" if category else "overall_rating"
+    cells = sorted(h3.grid_disk("891e7689c93ffff", 2))[:12]
+    scores = [
+        {"h3_id": cell, score_key: rating}
+        for cell, rating in zip(cells, [0, 0, 65, 20, 41, 0, 12, 35, 36, 72, 59, 90])
+    ]
+    first = next(row["h3_id"] for row in scores if row[score_key] == expected_scores[0])
+
+    async def addresses(ids):
+        assert list(ids) == [
+            next(row["h3_id"] for row in scores if row[score_key] == score) for score in expected_scores
+        ]
+        return {first: "вулиця Прикладна, 12"}
+
+    rate = AsyncMock(return_value=scores)
+    monkeypatch.setattr(hexagons, "rate_all_hexagons", rate)
+    monkeypatch.setattr(ai_assistant, "get_hex_addresses", addresses)
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(execute=AsyncMock())
+
+    groq = ai_assistant.GroqClient("fixture-key", "fixture-model")
+    complete = AsyncMock(side_effect=AssertionError("Ranked addresses should be formatted on the server"))
+    monkeypatch.setattr(groq, "_complete", complete)
+    service = chat_service.ChatAIService(
+        SimpleNamespace(parse_query=AsyncMock(side_effect=AssertionError("Expected explicit routing"))),
+        groq, ai_assistant.answer_intent, session,
+    )
+    monkeypatch.setattr(chat_service, "_get_service", AsyncMock(return_value=service))
+    monkeypatch.setattr(chat, "generate_reply", chat_service.generate_reply)
+
+    with connect(http) as ws:
+        token = open_session(ws)["sessionToken"]
+        send(ws, "rank", question)
+        accepted(ws, "rank")
+        event = ws.receive_json()
+        assert event["type"] == "answer.completed"
+        answer = event["text"]
+        history = open_session(ws, token)["history"]
+        assert history[-1]["activeQuestion"] == saved_question
+        assert history[-1]["answer"] == answer
+
+    rows = [line for line in answer.splitlines() if line.startswith("- ")]
+    assert [int(line.rsplit("**", 2)[1].split("/")[0]) for line in rows] == expected_scores
+    assert f"[вулиця Прикладна, 12](/?hex={first}#map)" in rows[0]
+    assert "Знайти ці ділянки можна за наведеними адресами." in answer
+    for row, score in zip(rows[1:], expected_scores[1:]):
+        cell = next(item["h3_id"] for item in scores if item[score_key] == score)
+        assert f"[Показати ділянку в Околі](/?hex={cell}#map)" in row
+    assert rate.await_args.kwargs.get("category") == category
+    if category:
+        assert "Спорт" in answer
+    complete.assert_not_awaited()
+
 
 def clear_session(ws, token, request_id="clear_1"):
     ws.send_json({"type": "session.clear", "requestId": request_id, "sessionToken": token})

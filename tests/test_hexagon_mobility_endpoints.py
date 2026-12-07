@@ -12,6 +12,7 @@ from app.scoring import SYSTEM_WEIGHTS
 
 def _client(monkeypatch):
     monkeypatch.setenv("DB_URL", "postgresql://test:test@localhost/test")
+    monkeypatch.setattr(hexagons.settings, "EXTERNAL_TRANSPORT_ENABLED", True)
     app = FastAPI()
     app.include_router(hexagons.router)
     db = Mock()

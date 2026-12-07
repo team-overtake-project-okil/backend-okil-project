@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import json
 import logging
 import secrets
 import re
@@ -13,8 +15,9 @@ from app.chat_protocol import ChatProtocolError, parse_message, parse_question, 
 from app.chat_service import (
     REPLY_TIMEOUT_SECONDS, ChatReplyError, checked_prompt_history, generate_next_prompt, generate_reply,
 )
-from app.chat_sessions import ChatSessionError, ChatSessionStore, ChatTurn
+from app.chat_sessions import MAX_SESSION_TURNS, ChatSessionError, ChatSessionStore, ChatTurn
 from app.config import settings
+from app.mobility_transport import mobility_modes
 from app.chat_dialogue import NEED_CELL
 from app.schemas import HexagonWeights
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -26,10 +29,11 @@ class MapMobility(BaseModel):
     transportation: str = "bus"
     anchor_lat: list[Annotated[float, Field(ge=-90, le=90)]] | None = None
     anchor_lon: list[Annotated[float, Field(ge=-180, le=180)]] | None = None
-    weight: list[Annotated[float, Field(ge=0)]] | None = None
+    weight: list[Annotated[float, Field(gt=0)]] | None = None
 
     @model_validator(mode="after")
     def matching_destinations(self):
+        mobility_modes(self.transportation)
         if self.anchor_lat is None and self.anchor_lon is None and self.weight is None:
             return self
         if (not self.anchor_lat or not self.anchor_lon or len(self.anchor_lat) != len(self.anchor_lon)
@@ -46,6 +50,15 @@ async def send_error(send: SendEvent, code: str, message: str, request_id: str |
     await send({"type": "error", "requestId": request_id, "code": code, "message": message})
 
 
+def _public_history(history: list[ChatTurn]) -> list[ChatTurn]:
+    public = []
+    for turn in history:
+        item = turn.copy()
+        item.pop("requestContext", None)
+        public.append(item)
+    return public
+
+
 async def run_reply(
     store: ChatSessionStore, token: str, request_id: str, question: str, send: SendEvent,
     stream: bool = False,
@@ -53,15 +66,18 @@ async def run_reply(
     mobility: dict | None = None,
 ) -> None:
     attempt = secrets.token_hex(16)
+    request_context = hashlib.sha256(
+        json.dumps([weights, mobility], sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
     # A cancelled Redis write may already have applied. Release only our own attempt.
     needs_cleanup = True
     error: tuple[str, str] | None = None
     try:
         history, answer = await store.begin(
-            token, request_id, question, attempt, REPLY_TIMEOUT_SECONDS + 30
+            token, request_id, question, attempt, REPLY_TIMEOUT_SECONDS + 30, request_context=request_context,
         )
         needs_cleanup = answer is None
-        history = checked_prompt_history(history)
+        history = checked_prompt_history(_public_history(history))
         next_prompt = None
         await send({"type": "message.accepted", "requestId": request_id})
         if answer is None:
@@ -88,7 +104,7 @@ async def run_reply(
                 logger.error("Chat reply generation failed (%s)", type(exc).__name__)
                 raise ChatSessionError("reply_failed", "The reply could not be prepared.") from None
 
-            if not state.get("social") and answer != NEED_CELL:
+            if len(history) + 1 < MAX_SESSION_TURNS and not state.get("social") and answer != NEED_CELL:
                 prompt_options = {}
                 prompt_history = history
                 if state.get("activeQuestion"):
@@ -183,7 +199,7 @@ async def chat_websocket(websocket: WebSocket) -> None:
                         history = []
                     else:
                         snapshot = await store.snapshot(supplied_token)
-                        history = checked_prompt_history(snapshot["history"])
+                        history = checked_prompt_history(_public_history(snapshot["history"]))
                         pending = snapshot.get("pending")
                         if pending and "requestId" in pending:
                             unfinished["pending"] = {

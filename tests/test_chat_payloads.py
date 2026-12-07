@@ -43,6 +43,7 @@ def client(monkeypatch, redis_server):
     monkeypatch.setattr(chat.settings, "CORS_ORIGINS", [ORIGIN])
     reply = AsyncMock(return_value=ANSWER)
     monkeypatch.setattr(chat, "generate_reply", reply)
+    monkeypatch.setattr(chat, "generate_next_prompt", AsyncMock(return_value=None))
     with TestClient(app) as http:
         yield http, reply, store
 
@@ -80,6 +81,32 @@ def expire(redis_server, token):
 # --- success payloads ---------------------------------------------------------
 
 
+def test_request_id_cannot_replay_with_different_map_settings(client):
+    http, reply, _ = client
+    with connect(http) as ws:
+        ready = open_session(ws)
+        message = {"type": "message.send", "requestId": "same", "text": "Поясни оцінку", "weights": {"health": 1}}
+        ws.send_json(message)
+        assert receive_answer(ws, "same")["type"] == "answer.completed"
+        ws.send_json({**message, "weights": {"health": 5}})
+        assert ws.receive_json()["code"] == "request_id_reused"
+        assert "requestContext" not in open_session(ws, ready["sessionToken"])["history"][0]
+    reply.assert_awaited_once()
+
+
+@pytest.mark.parametrize("mobility", [
+    {"transportation": "walk"},
+    {"anchor_lat": [49.84], "anchor_lon": [24.03], "weight": [0]},
+])
+def test_invalid_mobility_is_rejected_before_generation(client, mobility):
+    http, reply, _ = client
+    with connect(http) as ws:
+        open_session(ws)
+        ws.send_json({"type": "message.send", "requestId": "invalid", "text": "Покажи рейтинг", "mobility": mobility})
+        assert ws.receive_json()["code"] == "invalid_mobility"
+    reply.assert_not_awaited()
+
+
 def test_session_open_returns_exact_ready_payload(client):
     http, _, _ = client
     with connect(http) as ws:
@@ -97,7 +124,7 @@ def test_question_produces_the_documented_event_sequence_and_calls_ai_once(clien
         ask(ws, "req_7", "Поясни оцінку")
         completed = receive_answer(ws, "req_7")
     assert completed == {"type": "answer.completed", "requestId": "req_7", "text": ANSWER}
-    reply.assert_awaited_once_with("Поясни оцінку", [])
+    reply.assert_awaited_once_with("Поясни оцінку", [], state={}, on_part=None)
 
 
 def test_restored_session_returns_history_items_in_order_with_exact_fields(client):
@@ -357,7 +384,7 @@ def test_redis_failure_while_starting_a_reply_returns_storage_error_without_call
 def test_second_question_on_the_same_socket_is_busy_and_ai_is_called_once(client):
     http, reply, _ = client
 
-    async def pending(*args):
+    async def pending(*args, **kwargs):
         await asyncio.Event().wait()
 
     reply.side_effect = pending
@@ -374,7 +401,7 @@ def test_second_question_on_the_same_socket_is_busy_and_ai_is_called_once(client
 def test_reopening_a_session_while_a_reply_is_pending_is_busy(client):
     http, reply, _ = client
 
-    async def pending(*args):
+    async def pending(*args, **kwargs):
         await asyncio.Event().wait()
 
     reply.side_effect = pending

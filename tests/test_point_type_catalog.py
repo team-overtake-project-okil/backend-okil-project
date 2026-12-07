@@ -45,6 +45,17 @@ def test_all_types_use_db_category_and_full_score_radius(row):
     assert "1 " + TYPE_LANGUAGE[TYPE_NAMES[row["type"]]][0] in text
 
 
+def test_legacy_entertainment_type_is_explained_in_ukrainian():
+    row = {"category": "enjoyment", "type": "entertainment", "r1": 600,
+           "nearest_point_dist_m": 120, "num_objects_in_radius": 11}
+    payload = prepare_category_data(SNAPSHOT["hexagon"], [row], {})["enjoyment"]
+
+    explanation = explain_category(payload)["explanation"]
+
+    assert "11 розважальних закладів" in explanation
+    assert "entertainment" not in explanation
+
+
 def test_updated_db_radius_is_used_without_updating_python_constants():
     row = {"type": "pharmacy", "r1": 123, "num_objects_in_radius": 1,
            "nearest_point_dist_m": 100}
