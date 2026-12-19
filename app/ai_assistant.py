@@ -11,7 +11,7 @@ from itertools import chain, zip_longest
 import h3
 import httpx
 from geoalchemy2 import Geometry
-from sqlalchemy import String, bindparam, cast, func, select, union
+from sqlalchemy import String, bindparam, case, cast, func, select, union
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,8 +28,10 @@ from app.scoring import calculate_category_ratings, calculate_overall_rating
 from app.rounding import round_final
 from app.route_geojson import hex_boundary_to_wkt
 from app.intent_classifier import Intent
+from app.park_names import chat_places, format_park_references
 from app.chat_dialogue import (
-    CLARIFY_RANK_CATEGORY, HEX_CONTENTS_QUESTION, NEAREST_PHARMACY_HOURS, RankScoreFilter,
+    ADDRESS_NOT_FOUND, ADDRESS_NOT_FOUND_EN, ADDRESS_SCORE_QUESTION, EN_TYPE_NAMES, clarify_rank_category, HEX_CONTENTS_QUESTION, INSIDE_CELL, NEED_CELL, NEAREST_PHARMACY_HOURS,
+    NEED_CELL_EN, RANK_DIFFERENCE, RankScoreFilter, is_project_starter, language, localize,
     rank_categories, rank_preference, rank_score_filter, ranking, requested_nearby_types,
 )
 from app.chat_sessions import ChatTurn
@@ -43,7 +45,7 @@ PROJECT_OVERVIEW = (
     "та порівняти оцінки ділянок за власними пріоритетами."
 )
 PROJECT_DEFINITION_QUESTION = re.compile(
-    r"що\s+(?:таке|це\s+за)\s+(?:про[єе]кт\s+)?(?:окіл|okil)[?.!]*",
+    r"(?:що\s+(?:таке|це\s+за)\s+(?:про[єе]кт\s+)?|what is )(?:окіл|okil)[?.!]*",
     re.IGNORECASE,
 )
 PROJECT_CATEGORY_TERMS = re.compile(r"\b(?:категорі|критері|еколог|довкіл)", re.IGNORECASE)
@@ -73,8 +75,11 @@ SYSTEM_PROMPT = (
     "Якщо надано повний перелік категорій індексу OKIL і запитаної категорії "
     "немає в ньому, поясни, що OKIL не виставляє за нею окремого бала. "
     "НІКОЛИ не створюй великі таблиці з багатьма колонками для списків гексів чи об'єктів. "
-    "Для переліку ділянок використовуй маркований список. Поруч з оцінкою конкретної ділянки вказуй "
-    "її H3 ID із фактів. Бекенд підставить адресу й посилання на мапу. Не вигадуй адреси, посилання чи H3 ID. "
+    "Для переліку ділянок використовуй маркований список. Поруч з оцінкою ділянки в списку вставляй "
+    "лише значення поля «Ділянка» з фактів без підпису, дужок чи форматування. Система замінить його "
+    "посиланням на мапу. Не вигадуй адреси чи посилання. Ніколи не згадуй H3, ID або технічні "
+    "ідентифікатори й не проси користувача їх надати. Якщо потрібно уточнити місце, запитай так: "
+    f"«{NEED_CELL}» "
     "У відповідях про POI пиши природно й цікаво: згрупуй реальні місця за "
     "зрозумілим типом або категорією та назви їх. Не вигадуй, чим займається "
     "заклад, його послуги, якість чи інші подробиці, якщо цього немає в даних. "
@@ -99,7 +104,7 @@ HEX_COMPARISON_FORMAT = (
     "Якщо оцінки рівні, назви спільний бал один раз. "
     "На коротке запитання про різницю відповідай одним абзацом у межах двох речень, без заголовків і списків. "
     "Називай ділянки за назвами з чату в лапках «…», якщо ці назви є у фактах. "
-    "Для названої ділянки пиши назву без H3 ID. Для ділянки без назви використовуй переданий H3 ID. "
+    "Для ділянок без назви використовуй «перша ділянка» і «друга ділянка». "
     "Для порівняння з попередньою ділянкою використовуй «поточна ділянка» і «попередня ділянка». "
     "Якщо питають про одну категорію, наведи її бали й українську назву. "
     "Для ширшого порівняння додай короткий список доречних відмінностей між категоріями. "
@@ -115,6 +120,10 @@ NEIGHBORHOOD_FORMAT = (
 )
 CHAT_CATEGORY_NAMES = {
     **CATEGORY_NAMES, "health": "Здоров’я", "study": "Освіта", "enjoyment": "Дозвілля", "food": "Їжа",
+}
+EN_CATEGORY_NAMES = {
+    "health": "Health", "study": "Education", "daily": "Daily needs", "mobility": "Mobility",
+    "sport": "Sport", "enjoyment": "Leisure", "food": "Food", "security": "Safety",
 }
 RATING_INTENTS = {
     Intent.HEX_SCORE, Intent.COMPARE_HEXAGONS, Intent.HEX_OVERVIEW, Intent.MOBILITY_ROUTES,
@@ -297,20 +306,43 @@ class GroqClient:
             "збережи точно. Згрупуй їх за типом або категорією та додай короткий "
             "корисний підсумок без вигаданих подробиць. Не перелічуй типи, яких "
             "немає у списку, і не додавай окреме застереження про відсутні "
-            "зупинки, якщо користувач про них не питає. Ці дані саме для h3_id "
-            "з контексту. Не згадуй внутрішній формат даних.\n"
+            "зупинки, якщо користувач про них не питає. Пиши «поблизу вибраної ділянки». "
+            "Не згадуй внутрішній формат даних.\n"
             if intent is Intent.POI
             else ""
         )
         system_prompt = SYSTEM_PROMPT
+        if intent == Intent.POI and INSIDE_CELL.search(question):
+            intent_instructions = ("Перелічуй лише об’єкти в межах вибраної ділянки. "
+                                   "Не описуй їх як результати пошуку в радіусі навколо неї.\n")
         if intent == Intent.COMPARE_HEXAGONS:
-            system_prompt += "\n" + HEX_COMPARISON_FORMAT
+            system_prompt += "\n" + localize(
+                HEX_COMPARISON_FORMAT,
+                "Start with the higher score and the difference in points. Show both scores out of 100. "
+                "For a tie, give the shared score once. Use saved names or first and second area. "
+                "For a single category compare that category only. Keep short comparisons to two sentences.",
+            )
         elif intent == Intent.NEIGHBORHOOD_CONTEXT:
             system_prompt += "\n" + NEIGHBORHOOD_FORMAT
+        if language.get() == "en":
+            if intent == Intent.POI:
+                intent_instructions = (
+                    "Only list places inside the selected area.\n" if INSIDE_CELL.search(question) else
+                    "Group nearby places by type. Some may be outside the area. Keep names intact. "
+                    "Only list place types present in the supplied records. Mention missing stops only if asked. "
+                    "Use plain labels and give a brief summary based solely on the supplied facts.\n"
+                )
+            system_prompt = system_prompt.replace("українською", "англійською").replace(NEED_CELL, NEED_CELL_EN)
+            system_prompt = system_prompt.replace("українські назви категорій", "англійські назви категорій")
+            system_prompt = ("Write every heading, explanation and list label in English. "
+                             "Earlier replies and reference data may be Ukrainian. "
+                             "Keep official place names, street addresses and links intact.\n" + system_prompt)
         messages = [{"role": "system", "content": system_prompt}]
         for turn in history:
+            # A selection command may have arrived with the previous attachment.
+            question_text = turn.get("activeQuestion") if turn.get("addressSelection") or turn.get("locationCleared") else None
             messages.extend((
-                {"role": "user", "content": turn["question"]},
+                {"role": "user", "content": question_text or turn["question"]},
                 {"role": "assistant", "content": turn["answer"]},
             ))
         facts = model_poi_context(context, question)
@@ -514,6 +546,14 @@ def nearby_objects(statement, model, h3_id):
             .where(func.ST_DWithin(model.geom, HexTable.geom, PointType.radius_of_influence_3)))
 
 
+def _park_columns():
+    municipal = (Point.type == "park") & (Point.source == "lviv_city_council_parks")
+    return (
+        case((municipal, Point.external_id)).label("park_external_id"),
+        case((municipal, func.ST_AsBinary(cast(Point.geom, Geometry)))).label("park_position"),
+    )
+
+
 async def get_poi_information(
     db: AsyncSession,
     h3_id: str,
@@ -537,6 +577,7 @@ async def get_poi_information(
             Point.name.label("name"),
             Point.type.label("type"),
             PointType.category.label("category"),
+            *_park_columns(),
             func.ST_Distance(Point.geom, HexTable.geom).label("distance_m"),
         ), Point)
         .order_by("distance_m", Point.id)
@@ -551,7 +592,7 @@ async def get_poi_information(
         .order_by("distance_m", Stop.id)
     )
 
-    points = [dict(row) for row in point_result.mappings().all()]
+    points = chat_places(point_result.mappings().all())
     stops = [dict(row) for row in stop_result.mappings().all()]
     all_objects = sorted(points + stops, key=lambda item: item.get("distance_m", float("inf")))
     for item in all_objects:
@@ -567,7 +608,8 @@ async def get_poi_information(
         "objects": all_objects,
         "total_returned": len(all_objects),
         "truncated": False,
-        "scope": "Об’єкти в радіусі впливу свого типу від центру гекса, включно із сусідніми ділянками.",
+        "scope": ("Об’єкти всередині вибраної ділянки." if inside_cell else
+                  "Об’єкти в радіусі впливу свого типу від центру гекса, включно із сусідніми ділянками."),
     }
 
 
@@ -576,8 +618,9 @@ def format_poi_answer(poi_information: Mapping[str, Any], *, inside_cell: bool =
     objects = poi_information["objects"]
     if not objects:
         if inside_cell:
-            return f"У базі немає об’єктів у межах ділянки {h3_id}."
-        return f"У межах радіусів пошуку навколо {h3_id} не знайдено місць або зупинок."
+            return localize(f"У базі немає об’єктів у межах ділянки {h3_id}.", f"No places are recorded within {h3_id}.")
+        return localize(f"У межах радіусів пошуку навколо {h3_id} не знайдено місць або зупинок.",
+                        f"No places or stops were found within the search radius of {h3_id}.")
 
     grouped: dict[tuple[str, str], list[str]] = {}
     stop_count = 0
@@ -587,6 +630,9 @@ def format_poi_answer(poi_information: Mapping[str, Any], *, inside_cell: bool =
             stop_count += 1
         type_name = TYPE_NAMES.get(object_type, object_type)
         category_name = item["category_name"]
+        if language.get() == "en":
+            type_name = EN_TYPE_NAMES.get(object_type, object_type)
+            category_name = EN_CATEGORY_NAMES.get(item.get("category"), category_name)
         name = item.get("name")
         grouped.setdefault((category_name, type_name), []).append(
             name.strip() if isinstance(name, str) and name.strip() else type_name
@@ -594,6 +640,9 @@ def format_poi_answer(poi_information: Mapping[str, Any], *, inside_cell: bool =
 
     scope = "У межах ділянки" if inside_cell else "У межах радіусів пошуку навколо"
     lines = [f"{scope} {h3_id} знайдено {poi_information['total_returned']} об'єктів:"]
+    if language.get() == "en":
+        scope = "within" if inside_cell else "near"
+        lines = [f"Places found {scope} {h3_id} — {poi_information['total_returned']}."]
     for (category_name, type_name), names in sorted(grouped.items()):
         lines.append(
             f"- {category_name} — {type_name} ({len(names)}): "
@@ -601,9 +650,9 @@ def format_poi_answer(poi_information: Mapping[str, Any], *, inside_cell: bool =
         )
 
     if stop_count == 0 and not inside_cell:
-        lines.append("Зупинок громадського транспорту в радіусі пошуку немає.")
+        lines.append(localize("Зупинок громадського транспорту в радіусі пошуку немає.", "No public transport stops were found nearby."))
     if poi_information["truncated"]:
-        lines.append("Список обрізано: показано лише перші 100 об'єктів.")
+        lines.append(localize("Список обрізано: показано лише перші 100 об'єктів.", "Showing the first 100 places."))
     return "\n".join(lines)
 
 
@@ -685,11 +734,12 @@ async def get_mobility_information(
     user_weights: Mapping[str, float] | None = None,
     *,
     mobility: Mapping[str, Any] | None = None,
+    inside_cell: bool = False,
 ) -> dict[str, Any] | None:
     hex_info = await get_hex_information(db, h3_id, user_weights, mobility=mobility)
     if hex_info is None:
         return None
-    poi_info = await get_poi_information(db, h3_id)
+    poi_info = await get_poi_information(db, h3_id, **({"inside_cell": True} if inside_cell else {}))
     stops = [obj for obj in poi_info["objects"] if obj["type"] == "gtfs_stop"]
     mobility_category = next(
         (cat for cat in hex_info["categories"] if cat["category"] == "mobility"),
@@ -699,7 +749,8 @@ async def get_mobility_information(
         "h3_id": h3_id,
         "mobility_score_details": mobility_category,
         "stops_in_hex": stops,  # Historical payload key.
-        "stop_scope": "Зупинки в радіусі пошуку від центру, включно із сусідніми ділянками.",
+        "stop_scope": ("Зупинки в межах ділянки." if inside_cell else
+                       "Зупинки в радіусі пошуку від центру, включно із сусідніми ділянками."),
         "stops_count": len(stops),
         "ui_feature_hint": (
             "Для візуалізації ліній маршрутів на карті увімкніть перемикач "
@@ -739,7 +790,7 @@ async def get_top_hexagons_information(
         "total_evaluated": len(ratings),
     }
     if category:
-        result["category_name"] = CATEGORY_NAMES[category]
+        result["category_name"] = localize(CATEGORY_NAMES[category], EN_CATEGORY_NAMES[category])
     return result
 
 
@@ -751,8 +802,19 @@ async def format_ranked_hexagons(
     scope = f" за категорією «{category}»" if category else " за загальною оцінкою"
     condition = f" {score_filter.phrase}" if score_filter else ""
     rows = context["bottom_hexagons" if worst else "top_hexagons"]
+    if language.get() == "en":
+        order = "lowest" if worst else "highest"
+        scope = f" for {category}" if category else " overall"
+        if score_filter:
+            if score_filter.end is not None:
+                scope += f" (range {score_filter.score:f}–{score_filter.end:f})"
+            else:
+                symbol = {"above": ">", "below": "<", "at_least": "≥", "at_most": "≤",
+                          "equal": "=", "not_equal": "≠"}[score_filter.comparison]
+                scope += f" (score {symbol} {score_filter.score:f})"
     if not rows:
-        return f"За поточними налаштуваннями немає ділянок{scope}{condition}."
+        return localize(f"За поточними налаштуваннями немає ділянок{scope}{condition}.",
+                        "No areas match your current settings.")
 
     addresses = await get_hex_addresses(str(row["h3_id"]) for row in rows)
     score_key = "category_score" if category else "overall_rating"
@@ -762,24 +824,27 @@ async def format_ranked_hexagons(
         address = addresses.get(cell)
         location = hexagon_map_link(cell, address)
         if not address:
-            location = f"Адресу не підтверджено. {location}"
+            location = localize("Адресу не підтверджено. ", "Address unconfirmed. ") + location
         items.append(f"- {location} — **{row[score_key]}/100**")
 
-    sections = [f"**Ділянки з {order} балами{scope}{condition}**"]
+    sections = [localize(f"**Ділянки з {order} балами{scope}{condition}**", f"**Areas with the {order} scores{scope}**")]
     if addresses:
-        sections.append("Знайти ці ділянки можна за наведеними адресами. Натисніть на адресу, щоб відкрити ділянку на мапі Околу.")
+        sections.append(localize("Знайти ці ділянки можна за наведеними адресами. Натисніть на адресу, щоб відкрити ділянку на мапі Околу.",
+                                 "Select an address to open the area on the Okil map."))
     sections.append("\n".join(items))
     if len(rows) < limit:
-        sections.append(f"Знайдено {len(rows)} із {limit} запитаних ділянок.")
+        sections.append(localize(f"Знайдено {len(rows)} із {limit} запитаних ділянок.", f"Found {len(rows)} of {limit} requested areas."))
     if addresses:
-        sections.append("Адреси надані [Geoapify](https://www.geoapify.com/) "
-                        "та [OpenStreetMap](https://www.openstreetmap.org/copyright).")
+        sections.append(localize("Адреси надані ", "Addresses provided by ") + "[Geoapify](https://www.geoapify.com/)"
+                        + localize(" та ", " and ") + "[OpenStreetMap](https://www.openstreetmap.org/copyright).")
     return "\n\n".join(sections)
 
 
 def extract_simulated_weights(question: str, base: Mapping[str, float] | None = None) -> dict[str, float]:
     q_lower = question.lower()
     weights = HexagonWeights().model_dump() if base is None else dict(base)
+    if re.search(r"\b(?:скинь|скинути|обнули|віднови|поверни)\b.*(?:пріоритет|ваг|стандартн|початков)|reset.*(?:weight|priorit)", q_lower):
+        return HexagonWeights().model_dump()
     keyword_map = {
         "mobility": ("мобільн", "транспорт", "зупинк", "маршрут"),
         "daily": ("щоден", "потреб", "магазин", "супермаркет", "аптек"),
@@ -790,8 +855,13 @@ def extract_simulated_weights(question: str, base: Mapping[str, float] | None = 
         "food": ("їж", "їжі", "харчув", "кав", "ресторан", "кафе"),
         "security": ("безпек", "укритт", "сховищ"),
     }
-    commands = r"(?:збільш|зменш|вимкн|прибер|постав|встанов|увімкн)"
-    clauses = re.split(rf"(?:[,;]\s*|\s+(?:і|й|та|а|або)\s+)(?={commands})", q_lower)
+    for category, label in EN_CATEGORY_NAMES.items():
+        keyword_map[category] += (label.casefold(),)
+    keyword_map["mobility"] += ("transport",)
+    commands = r"(?:збільш|зменш|вимкн|прибер|постав|встанов|увімкн|increase|decrease|set\b)"
+    clauses = re.split(
+        rf"(?:[,;]\s*|\s+(?:і|й|та|а|або|and)\s+)(?={commands}|без\b)|(?:,\s*|\s+)(?:але|but)\s+", q_lower,
+    )
     for clause in clauses:
         mentioned = {
             category for category, stems in keyword_map.items()
@@ -800,15 +870,15 @@ def extract_simulated_weights(question: str, base: Mapping[str, float] | None = 
         if not mentioned:
             continue
 
-        if any(word in clause for word in ("тільки", "лише", "виключно")):
+        if any(word in clause for word in ("тільки", "лише", "виключно", "єдиний пріоритет", "єдина важлива", "only")):
             weights = {category: float(category in mentioned) for category in weights}
             continue
-        if re.search(commands, clause) and ("ваг" in clause or re.search(r"\bдо\s+\d", clause)):
-            numbers = list(re.finditer(r"(?<![\w.-])-?\d+(?:[.,]\d+)?(?![\w.-])", clause))
+        if re.search(commands, clause) and ("ваг" in clause or "weight" in clause or re.search(r"\b(?:до|на|to|by)\s+\d", clause)):
+            numbers = list(re.finditer(r"(?<![\w.-])-?\d+(?:[.,]\d+)?(?![\w-]|\.\d)", clause))
             if numbers:
                 values = [float(number[0].replace(",", ".")) for number in numbers]
                 if any(not 0 <= value <= 5 for value in values):
-                    raise InvalidSimulatedWeight("Вага має бути від 0 до 5.")
+                    raise InvalidSimulatedWeight(localize("Вага має бути від 0 до 5.", "Weight must be between 0 and 5."))
                 for category in mentioned:
                     stems = "|".join(keyword_map[category])
                     positions = [match.end() for match in re.finditer(rf"\b(?:{stems})\w*", clause)]
@@ -818,6 +888,13 @@ def extract_simulated_weights(question: str, base: Mapping[str, float] | None = 
                             None,
                         )
                         if next_value is not None:
+                            change = re.search(r"\b(збільш|зменш|increase|decrease)\w*.*?\b(?:на|by)\s+\d", clause)
+                            if change:
+                                delta = next_value if change[1] in ("збільш", "increase") else -next_value
+                                next_value = weights[category] + delta
+                                if not 0 <= next_value <= 5:
+                                    raise InvalidSimulatedWeight(localize("Вага після зміни має бути від 0 до 5.",
+                                                                          "The resulting weight must be between 0 and 5."))
                             weights[category] = next_value
                         elif len(values) == 1:
                             weights[category] = values[0]
@@ -829,7 +906,7 @@ def extract_simulated_weights(question: str, base: Mapping[str, float] | None = 
                 weights[category] = 5.0
             elif any(word in clause for word in ("зменш", "менш важли", "нижч")):
                 weights[category] = 0.5
-            else:
+            elif not re.match(r"^(?:з|зі|із)\s+", clause) or clause.startswith(("з пріоритетом", "з акцентом")):
                 weights[category] = 2.0
     return weights
 
@@ -910,12 +987,13 @@ async def get_neighborhood_information(
             Point.name.label("name"),
             Point.type.label("type"),
             PointType.category.label("category"),
+            *_park_columns(),
         )
         .join(PointType, Point.type == PointType.type)
         .where(cast(Point.h3_id, String).in_(neighbor_ids))
         .limit(60)
     )
-    neighbor_pois = [dict(row) for row in poi_result.mappings().all()]
+    neighbor_pois = chat_places(poi_result.mappings().all())
     for item in neighbor_pois:
         item["type_name"] = TYPE_NAMES.get(item["type"], item["type"])
         item["category_name"] = CATEGORY_NAMES.get(item["category"], item["category"])
@@ -931,11 +1009,11 @@ async def get_neighborhood_information(
 def named_hexagon_summary(name: str, center: Mapping[str, Any]) -> str:
     ratings = [
         f"{label} — {round_final(center[key])}/100"
-        for key, label in CHAT_CATEGORY_NAMES.items() if center.get(key) is not None
+        for key, label in (EN_CATEGORY_NAMES if language.get() == "en" else CHAT_CATEGORY_NAMES).items() if center.get(key) is not None
     ]
     sections = [
-        f"**Гекс «{name}» — {center['overall_rating']}/100**",
-        f"На мапі Околу — {center['h3_id']}",
+        localize(f"**Гекс «{name}»", f"**Area “{name}”") + f" — {center['overall_rating']}/100**",
+        localize("На мапі Околу — ", "On the Okil map — ") + center['h3_id'],
     ]
     if ratings:
         sections.append(" · ".join(ratings))
@@ -944,9 +1022,10 @@ def named_hexagon_summary(name: str, center: Mapping[str, Any]) -> str:
 
 def neighborhood_ratings_section(neighbors: Sequence[Mapping[str, Any]]) -> str:
     if not neighbors:
-        return "Поруч немає ділянок із доступними оцінками."
+        return localize("Поруч немає ділянок із доступними оцінками.", "No neighboring areas have scores available.")
     rows = [f"- {cell['h3_id']} — **{cell['overall_rating']}/100**" for cell in neighbors]
-    return "**Сусідні ділянки та їхні загальні оцінки**\n\n" + "\n".join(rows)
+    return localize("**Сусідні ділянки та їхні загальні оцінки**\n\n",
+                    "**Neighboring areas and their overall scores**\n\n") + "\n".join(rows)
 
 
 async def get_infrastructure_gaps_information(
@@ -979,7 +1058,7 @@ async def get_infrastructure_gaps_information(
     weak_categories = sorted(
         (category for category in hex_info["categories"] if category["enabled"]),
         key=lambda category: category["score"],
-    )[:3]
+    )
     return {
         "h3_id": h3_id,
         "overall_rating": hex_info["overall_rating"],
@@ -1014,19 +1093,23 @@ def format_category_comparison(
     first_score, second_score = score(first), score(second)
     rows = []
     for cell, value in ((first, first_score), (second, second_score)):
-        label = f"**{value}/100**" if value is not None else "оцінка недоступна"
+        label = f"**{value}/100**" if value is not None else localize("оцінка недоступна", "score unavailable")
         rows.append(f"- {cell['h3_id']} — {label}")
 
     if first_score is None or second_score is None:
-        conclusion = "Для порівняння потрібні оцінки обох ділянок."
+        conclusion = localize("Для порівняння потрібні оцінки обох ділянок.", "Both scores are needed for a comparison.")
     elif first_score == second_score:
-        conclusion = "Обидві ділянки мають однаковий бал."
+        conclusion = localize("Обидві ділянки мають однаковий бал.", "Both areas have the same score.")
     else:
         first_matches = first_score < second_score if lower else first_score > second_score
         cell_label = "перша" if first_matches else "друга"
         direction = "Нижчий" if lower else "Вищий"
         conclusion = f"{direction} бал має {cell_label} ділянка. Різниця в балах — **{abs(first_score - second_score)}**."
-    return "\n\n".join((f"**{CHAT_CATEGORY_NAMES[category]}**", "\n".join(rows), conclusion))
+        area = "first" if first_matches else "second"
+        direction_en = "lower" if lower else "higher"
+        conclusion = localize(conclusion, f"The {area} area scores {direction_en} by **{abs(first_score - second_score)}** points.")
+    category_label = localize(CHAT_CATEGORY_NAMES[category], EN_CATEGORY_NAMES[category])
+    return "\n\n".join((f"**{category_label}**", "\n".join(rows), conclusion))
 
 
 async def answer_intent(
@@ -1043,7 +1126,13 @@ async def answer_intent(
     comparison_h3_id: str | None = None,
     comparison_names: Mapping[str, str] | None = None,
     overview_name: str | None = None,
+    selected_address: str | None = None,
+    comparison_addresses: Mapping[str, str] | None = None,
+    selected_info: Mapping[str, Any] | None = None,
 ) -> str:
+    known_addresses = dict(comparison_addresses or {})
+    if h3_id and selected_address:
+        known_addresses[h3_id] = selected_address
     score_options = {}
     if user_weights is not None:
         score_options["user_weights"] = user_weights
@@ -1053,24 +1142,40 @@ async def answer_intent(
     if intent == Intent.HEX_SCORE or intent == "hex_score":
         if not h3_id:
             raise ValueError("An H3 ID is required to explain a hexagon rating.")
-        context = await get_hex_information(db, h3_id, **score_options)
+        context = selected_info or await get_hex_information(db, h3_id, **score_options)
         if context is None:
-            return "Ділянку з указаним H3 ID не знайдено в базі даних."
+            return localize(ADDRESS_NOT_FOUND, ADDRESS_NOT_FOUND_EN)
+        if selected_address and ADDRESS_SCORE_QUESTION.fullmatch(question):
+            label = localize("Індекс комфорту", "Comfort score")
+            return f"{hexagon_map_link(h3_id, selected_address)} — {label} **{context['overall_rating']}/100**."
     elif intent == Intent.COMPARE_HEXAGONS:
         if not h3_id or not comparison_h3_id or h3_id == comparison_h3_id:
             raise ValueError("Two distinct H3 IDs are required to compare hexagons.")
-        first = await get_hex_information(db, h3_id, **score_options)
+        first = selected_info or await get_hex_information(db, h3_id, **score_options)
         if first is None:
-            return "Першу ділянку для порівняння не знайдено в базі даних."
+            return localize("Першу ділянку для порівняння не знайдено в базі даних.", "The first area could not be found.")
         second = await get_hex_information(db, comparison_h3_id, **score_options)
         if second is None:
-            return "Другу ділянку для порівняння не знайдено в базі даних."
+            return localize("Другу ділянку для порівняння не знайдено в базі даних.", "The second area could not be found.")
+        def uses_mobility(cell):
+            return any(item["category"] == "mobility" and item.get("enabled") for item in cell["categories"])
+
+        if uses_mobility(first) != uses_mobility(second):
+            # Recalculate the affected side on the same basis as the unavailable side.
+            shared = {**(user_weights or HexagonWeights().model_dump()), "mobility": 0.0}
+            if uses_mobility(first):
+                first = await get_hex_information(db, h3_id, shared)
+            else:
+                second = await get_hex_information(db, comparison_h3_id, shared)
+            if first is None or second is None:
+                return localize(ADDRESS_NOT_FOUND, ADDRESS_NOT_FOUND_EN)
         context = {"current_hex": first, "previous_hex": second}
         categories = rank_categories(question)
         if len(categories) == 1 and not COMPARISON_EXPLANATION_REQUEST.search(question):
             answer = format_category_comparison(first, second, categories[0], lower=bool(LOWER_COMPARISON.search(question)))
             return await link_hexagon_mentions(
                 answer, context, primary_cells=(h3_id, comparison_h3_id), names=comparison_names,
+                known_addresses=known_addresses,
             )
         if comparison_names:
             context = {
@@ -1082,15 +1187,19 @@ async def answer_intent(
     elif intent == Intent.POI or intent == "poi":
         if not h3_id:
             raise ValueError("An H3 ID is required to look up nearby places.")
-        context = await get_poi_information(db, h3_id)
+        inside = bool(INSIDE_CELL.search(question))
+        context = await get_poi_information(db, h3_id, **({"inside_cell": True} if inside else {}))
         if NEAREST_PHARMACY_HOURS.fullmatch(question):
             pharmacy = next((item for item in context["objects"] if item["type"] == "pharmacy"), None)
-            answer = "У базі немає годин роботи аптек."
+            answer = localize("У базі немає годин роботи аптек.", "Pharmacy opening hours are unavailable.")
             if pharmacy:
-                name = pharmacy.get("name") or "Аптека"
-                answer = f"Найближча аптека — **{name}** ({pharmacy['distance_m']} м від центру ділянки). {answer}"
+                name = pharmacy.get("name") or localize("Аптека", "Pharmacy")
+                answer = localize(
+                    f"Найближча аптека — **{name}** ({pharmacy['distance_m']} м від центру ділянки). {answer}",
+                    f"Nearest pharmacy — **{name}** ({pharmacy['distance_m']} m from the area centre). {answer}",
+                )
             else:
-                answer = f"Поблизу цієї ділянки аптек не знайдено. {answer}"
+                answer = localize("Поблизу цієї ділянки аптек не знайдено. ", "No pharmacies found nearby. ") + answer
             return answer
         requested_types = requested_nearby_types(question)
         if requested_types:
@@ -1098,38 +1207,47 @@ async def answer_intent(
             for object_type in requested_types:
                 places = [item for item in context["objects"] if item["type"] == object_type]
                 label = "Школи" if object_type == "school" else TYPE_NAMES[object_type]
+                label = localize(label, EN_TYPE_NAMES[object_type])
                 if not places:
-                    groups.append(f"**{label}** — у радіусі пошуку не знайдено.")
+                    scope = "у межах ділянки" if inside else "у радіусі пошуку"
+                    groups.append(localize(f"**{label}** — {scope} не знайдено.",
+                                           f"**{label}** — none found {'within the area' if inside else 'nearby'}."))
                     continue
                 rows = [
-                    f"- {item.get('name') or label} — {item['distance_m']} м"
+                    f"- {item.get('name') or label} — {item['distance_m']} {localize('м', 'm')}"
                     for item in places
                 ]
                 groups.append(f"**{label}**\n\n" + "\n".join(rows))
-            answer = f"**Поруч із ділянкою** {h3_id}\n\n" + "\n\n".join(groups)
-            return await link_hexagon_mentions(answer, context, primary_cells=(h3_id,))
+            heading = "У межах ділянки" if inside else "Поруч із ділянкою"
+            heading = localize(heading, "Within the area" if inside else "Nearby places")
+            answer = f"**{heading}** {h3_id}\n\n" + "\n\n".join(groups)
+            return await link_hexagon_mentions(answer, context, primary_cells=(h3_id,), known_addresses=known_addresses)
         if not context["objects"]:
-            return await link_hexagon_mentions(format_poi_answer(context), context, primary_cells=(h3_id,))
+            return await link_hexagon_mentions(
+                format_poi_answer(context, inside_cell=inside), context, primary_cells=(h3_id,), known_addresses=known_addresses,
+            )
     elif intent == Intent.HEX_OVERVIEW or intent == "hex_overview":
         if not h3_id:
             raise ValueError("An H3 ID is required for a full hexagon overview.")
         if HEX_CONTENTS_QUESTION.fullmatch(question):
-            scores = await get_hex_information(db, h3_id, **score_options)
+            scores = selected_info or await get_hex_information(db, h3_id, **score_options)
             if scores is None:
-                return "Ділянку не знайдено в базі даних."
+                return localize(ADDRESS_NOT_FOUND, ADDRESS_NOT_FOUND_EN)
             places = await get_poi_information(db, h3_id, inside_cell=True)
             answer = format_poi_answer(places, inside_cell=True)
-            answer += f"\n\n**Індекс комфорту — {scores['overall_rating']}/100.**"
-            return await link_hexagon_mentions(answer, places, primary_cells=(h3_id,))
+            answer += f"\n\n**{localize('Індекс комфорту', 'Comfort score')} — {scores['overall_rating']}/100.**"
+            return await link_hexagon_mentions(answer, places, primary_cells=(h3_id,), known_addresses=known_addresses)
         context = await get_hex_overview_information(db, h3_id, **score_options)
         if context is None:
-            return "Ділянку з указаним H3 ID не знайдено в базі даних."
+            return localize(ADDRESS_NOT_FOUND, ADDRESS_NOT_FOUND_EN)
     elif intent == Intent.MOBILITY_ROUTES or intent == "mobility_routes":
         if not h3_id:
             raise ValueError("An H3 ID is required to analyze mobility routes.")
+        if INSIDE_CELL.search(question):
+            score_options["inside_cell"] = True
         context = await get_mobility_information(db, h3_id, **score_options)
         if context is None:
-            return "Ділянку з указаним H3 ID не знайдено в базі даних."
+            return localize(ADDRESS_NOT_FOUND, ADDRESS_NOT_FOUND_EN)
     elif intent == Intent.WEIGHTS_SIMULATION or intent == "weights_simulation":
         if not h3_id:
             raise ValueError("An H3 ID is required to simulate custom weights.")
@@ -1137,7 +1255,7 @@ async def answer_intent(
         new_weights = extract_simulated_weights(question, previous_weights)
         hexagon = await fetch_hexagon(db, h3_id)
         if hexagon is None:
-            return "Ділянку з указаним H3 ID не знайдено в базі даних."
+            return localize(ADDRESS_NOT_FOUND, ADDRESS_NOT_FOUND_EN)
 
         mobility_weight = max(previous_weights.get("mobility", 0), new_weights.get("mobility", 0))
         mobility_scores = await _mobility_scores([h3_id], {"mobility": mobility_weight}, mobility)
@@ -1148,56 +1266,87 @@ async def answer_intent(
         if h3_id not in mobility_scores:
             previous_effective = {**previous_weights, "mobility": 0}
             new_effective = {**new_weights, "mobility": 0}
+        if not any(new_effective.values()):
+            if new_weights.get("mobility", 0) > 0:
+                return localize("Бал мобільності недоступний. Без нього неможливо обчислити індекс лише за транспортом.",
+                                "The mobility score is unavailable. A transport-only score cannot be calculated.")
+            return localize("Для розрахунку залиште хоча б одну категорію з додатною вагою.",
+                            "Keep at least one category with a positive weight.")
         previous = calculate_overall_rating(hexagon, previous_effective)
         updated = calculate_overall_rating(hexagon, new_effective)
         difference = updated - previous
         change = f"Зміна в балах — **{difference:+d}**." if difference else "Індекс не змінився."
-        sections = [f"**Індекс комфорту** — **{previous}/100 → {updated}/100**. {change}"]
+        if language.get() == "en":
+            change = f"Change — **{difference:+d}** points." if difference else "The score is unchanged."
+        sections = [localize("**Індекс комфорту**", "**Comfort score**") + f" — **{previous}/100 → {updated}/100**. {change}"]
 
         changes = []
-        for category, label in CHAT_CATEGORY_NAMES.items():
+        labels = EN_CATEGORY_NAMES if language.get() == "en" else CHAT_CATEGORY_NAMES
+        for category, label in labels.items():
             before = previous_weights.get(category, 0)
             after = new_weights.get(category, 0)
             if before != after:
-                weights = f"{before:g} → {after:g}".replace(".", ",")
-                changes.append(f"- {label} — {weights}" + (" (виключено з розрахунку)" if after == 0 else ""))
-        sections.append("**Змінені ваги**\n\n" + "\n".join(changes) if changes else "Ваги не змінилися.")
+                weights = f"{before:g} → {after:g}".replace(".", localize(",", "."))
+                excluded = localize(" (виключено з розрахунку)", " (excluded)") if after == 0 else ""
+                changes.append(f"- {label} — {weights}{excluded}")
+        sections.append(localize("**Змінені ваги**\n\n", "**Changed weights**\n\n") + "\n".join(changes)
+                        if changes else localize("Ваги не змінилися.", "Weights are unchanged."))
         if mobility_weight > 0 and h3_id not in mobility_scores:
-            sections.append("Бал мобільності недоступний, тому її вагу не враховано в обох оцінках.")
+            sections.append(localize("Бал мобільності недоступний, тому її вагу не враховано в обох оцінках.",
+                                     "Mobility was unavailable and excluded from both scores."))
+        sections.append(localize("Це симуляція. Пріоритети на карті не змінилися.",
+                                 "This simulation leaves your map priorities unchanged."))
         return "\n\n".join(sections)
     elif intent == Intent.TOP_HEXAGONS or intent == "top_hexagons":
         params = ranking(question)
         if params is None and re.search(r"(?<![\w.-])\d{1,3}(?![\w.-])", question):
-            return "Уточніть кількість і порядок, наприклад «покажи 10 найкращих гексів»."
+            return localize("Уточніть кількість і порядок, наприклад «покажи 10 найкращих гексів».", "Specify the number and order, for example “Show the top 10 areas”.")
         limit, worst = params or (5, False)
         if not 1 <= limit <= 100:
-            return "Оберіть кількість гексів від 1 до 100."
+            return localize("Оберіть кількість гексів від 1 до 100.", "Choose between 1 and 100 areas.")
         preference = rank_preference(question)
         if preference:
             user_weights = extract_simulated_weights(preference, user_weights)
         score_filter = rank_score_filter(question)
         categories = rank_categories(question)
         if len(categories) > 1:
-            return CLARIFY_RANK_CATEGORY
+            return clarify_rank_category()
         category = next(iter(categories), None)
         context = await get_top_hexagons_information(
             db, limit=limit, worst=worst, score_filter=score_filter, category=category,
             user_weights=user_weights, mobility=mobility,
         )
+        if RANK_DIFFERENCE.search(question):
+            rows = context["top_hexagons"]
+            if len(rows) < 2:
+                return localize("Для порівняння потрібні принаймні дві ділянки.", "A comparison requires at least two areas.")
+            key = "category_score" if category else "overall_rating"
+            difference = rows[0][key] - rows[1][key]
+            return localize(f"Різниця між першим і другим місцями — **{difference}** балів.",
+                            f"The top two areas are **{difference}** points apart.")
         return await format_ranked_hexagons(context, limit=limit, worst=worst, score_filter=score_filter)
     elif intent == Intent.PROJECT_INFO or intent == "project_info":
         if PROJECT_DEFINITION_QUESTION.fullmatch(question.strip()):
-            return PROJECT_OVERVIEW
+            return localize(PROJECT_OVERVIEW, "Okil is an interactive map of Lviv’s infrastructure. "
+                            "Explore nearby services and compare areas using your own priorities.")
         context = await _retrieve_chat_knowledge(
             db, question, query_embedding, get_project_information,
             timeout=settings.EMBEDDING_API_TIMEOUT_SECONDS,
         )
+        if is_project_starter(question):
+            # Ground generation even when the knowledge index has no match in the UI language.
+            context = context or {"project": PROJECT_OVERVIEW, "knowledge_fragments": []}
+            context["knowledge_fragments"] = [
+                "Map tools: address search, area cards with nearby places and scores, area comparison.",
+                "Category scores: 0–100, higher means better access. User priorities weight the overall index.",
+                *context["knowledge_fragments"],
+            ]
         if context is None:
-            return PROJECT_KNOWLEDGE_UNAVAILABLE
+            return localize(PROJECT_KNOWLEDGE_UNAVAILABLE, "Okil’s help information is temporarily unavailable.")
         if PROJECT_CATEGORY_TERMS.search(question):
             context["knowledge_fragments"].insert(0, CATEGORY_CATALOG)
         if not context["knowledge_fragments"]:
-            return PROJECT_KNOWLEDGE_MISSING
+            return localize(PROJECT_KNOWLEDGE_MISSING, "I couldn’t find that information in Okil’s help resources.")
     elif intent == Intent.TRANSIT_LINES or intent == "transit_lines":
         if not h3_id:
             raise ValueError("An H3 ID is required to check transit lines.")
@@ -1207,20 +1356,20 @@ async def answer_intent(
             raise ValueError("An H3 ID is required to check neighborhood context.")
         context = await get_neighborhood_information(db, h3_id, **score_options)
         if context is None:
-            return "Ділянку з указаним H3 ID не знайдено в базі даних."
+            return localize(ADDRESS_NOT_FOUND, ADDRESS_NOT_FOUND_EN)
     elif intent == Intent.INFRASTRUCTURE_GAPS or intent == "infrastructure_gaps":
         if not h3_id:
             raise ValueError("An H3 ID is required to check infrastructure gaps.")
         context = await get_infrastructure_gaps_information(db, h3_id, **score_options)
         if context is None:
-            return "Ділянку з указаним H3 ID не знайдено в базі даних."
+            return localize(ADDRESS_NOT_FOUND, ADDRESS_NOT_FOUND_EN)
     else:
         raise ValueError(f"Unsupported intent: {intent}")
 
     if intent == Intent.NEIGHBORHOOD_CONTEXT and overview_name is not None:
         answer = named_hexagon_summary(overview_name, context["center_hexagon"])
     elif intent == Intent.NEIGHBORHOOD_CONTEXT and NEIGHBOR_RATINGS_ONLY.fullmatch(question):
-        answer = f"На мапі Околу — {context['center_h3_id']}"
+        answer = localize("На мапі Околу — ", "On the Okil map — ") + context['center_h3_id']
     else:
         # Every supported intent may benefit from relevant explanatory knowledge.
         # Keep it separate from live/spatial facts so retrieved city-wide records
@@ -1236,15 +1385,19 @@ async def answer_intent(
             answer = await groq.answer(question, intent, context, history=history)
         else:
             answer = await groq.answer(question, intent, context)
+    if isinstance(answer, str):
+        answer = format_park_references(answer)
     if intent == Intent.NEIGHBORHOOD_CONTEXT and isinstance(answer, str) and answer.strip():
         center = context["center_h3_id"]
         sections = [answer.rstrip()]
         if center.lower() not in answer.lower():
-            sections.append(f"На мапі Околу — {center}")
+            sections.append(localize("На мапі Околу — ", "On the Okil map — ") + center)
         sections.append(neighborhood_ratings_section(context["neighbor_hexagons"]))
         answer = "\n\n".join(sections)
 
     primary_cells = ()
-    if comparison_h3_id or MAP_LOCATION_REQUEST.search(question):
+    if selected_address or comparison_h3_id or MAP_LOCATION_REQUEST.search(question):
         primary_cells = tuple(cell for cell in (h3_id, comparison_h3_id) if cell)
-    return await link_hexagon_mentions(answer, context, primary_cells=primary_cells, names=comparison_names)
+    return await link_hexagon_mentions(
+        answer, context, primary_cells=primary_cells, names=comparison_names, known_addresses=known_addresses,
+    )

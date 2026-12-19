@@ -69,18 +69,32 @@ The event sequence remains `message.accepted`, `answer.status` with stage
    `answer_intent`.
 3. Project questions use the upstream project's PostgreSQL context. POI and
    score questions additionally require a valid resolution-9 H3 ID.
-4. A hex can be identified by its H3 ID, the map selection or a name assigned
-   earlier in the chat. Comparisons with two resolved names or IDs use those two
-   cells. For questions about a single unnamed cell, the adapter can also reuse
-   the latest H3 supplied by the user. Example:
+4. Users select a cell on the map and press **Додати в чат**. When the assistant
+   asks for a location, they can also reply with a Lviv street and house number
+   such as `Стрийська, 115`. Only a single matching building from Geoapify
+   resumes the pending question. If the address is ambiguous or lookup is
+   unavailable, the user can retry or attach a map selection and send `тут`.
+   The service reuses the resolved cell for later questions. Comparisons can
+   use two addresses, two saved names or an attached cell and a saved name. Cell identifiers
+   are internal to the map context and link targets.
 
-   ```json
-   {"type":"message.send","requestId":"hex-1","text":"Які місця в 891e7689e8fffff?"}
-   ```
+   A direct command like `обери гекс Шевченка 418` takes precedence over an existing
+   attachment. After a unique address match and a successful database lookup,
+   `answer.completed` and the saved turn include `addressSelection` with `id`,
+   `address` and `score`. The frontend focuses that area and updates the chat
+   attachment. Inline questions such as `Які аптеки біля Шевченка 418?`
+   resolve the address before routing the remaining question. Comparing two
+   addresses selects the first one for follow-ups. An unsuccessful lookup
+   asks for clarification and removes the previous chat attachment.
 
-   A later `Які тут місця?` can reuse that H3 from completed Redis history.
+   Send `clearLocation: true` on the first message after manually removing the
+   attachment. The server marks the turn with `locationCleared: true` in
+   `answer.completed` and saved history. Earlier turns remain visible and saved
+   names can be recalled explicitly. Old locations and offers are excluded
+   from subsequent generation. The optional `language: "en"` selects English
+   for one request. The default is Ukrainian. Retry with the original flags.
 5. `answer_intent` builds factual DB context. When Groq generates an answer, it
-   receives all previous completed questions and answers in chronological order,
+   receives completed questions and answers since the last location reset,
    followed by the current question and its DB context. Score lookups and
    comparisons use the submitted category weights and mobility settings.
 6. If the session has room for another question, optional next-prompt generation
@@ -166,7 +180,8 @@ unchanged.
 - `ai_rate_limited`: Groq's temporary quota was exhausted.
 - `ai_context_too_large`: the full request exceeded Groq's input budget.
 - `ai_output_limit`: Groq stopped while generating the reply.
-- `context_required`: POI/score question needs an explicit H3 ID.
+- `context_required`: the question needs a location. Prompt for a street and
+  house number or a map selection attached to the chat.
 - `invalid_context`: invalid, ambiguous or non-resolution-9 H3 context.
 - `session_limit_reached`: the session already has 15 completed turns. Clearing
   the chat lets the user start a fresh session.

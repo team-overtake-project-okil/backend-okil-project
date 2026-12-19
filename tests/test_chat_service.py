@@ -48,6 +48,164 @@ def test_current_context_overrides_history_and_case_is_normalized():
     assert hex_context(f"Оцінка {CELL.upper()}", [turn(OTHER_CELL)]) == CELL
 
 
+@pytest.mark.parametrize("question,intent", [
+    ("Які аптеки біля Шевченка 418?", "poi"),
+    ("Обери гекс Шевченка 418 і покажи аптеки поруч", "poi"),
+    ("Який бал у ділянки за адресою Шевченка, 418?", "hex_score"),
+])
+def test_inline_address_uses_the_new_location_and_preserves_the_question(monkeypatch, question, intent):
+    lookup = AsyncMock(return_value=(CELL, "Шевченка, 418"))
+    monkeypatch.setattr(chat_service, "lookup_address_cell", lookup)
+    monkeypatch.setattr("app.ai_assistant.get_hex_information", AsyncMock(return_value={"overall_rating": 75}))
+    query = chat_service.resolve(question, []).question
+    service, answer, _ = backend([part(query, AssistantIntent.NEIGHBORHOOD_CONTEXT)])
+    state = {}
+    header = f"Ділянка Львова (H3: {OTHER_CELL}). Оцінка комфорту: 94/100. Категорії: .\n\n"
+    asyncio.run(service.reply(header + question, [turn(OTHER_CELL)], state=state))
+    lookup.assert_awaited_once_with("Шевченка", "418")
+    assert answer.await_args.args[3:] == (AssistantIntent(intent), CELL)
+    assert answer.await_args.kwargs["selected_address"] == "Шевченка, 418"
+    assert state["addressSelection"] == dict(id=CELL, address="Шевченка, 418", score=75)
+
+
+def test_compare_two_addresses_uses_both_verified_labels(monkeypatch):
+    places = [(CELL, "Шевченка, 418"), (OTHER_CELL, "Стрийська, 115")]
+    monkeypatch.setattr(chat_service, "lookup_address_cell", AsyncMock(side_effect=places))
+    monkeypatch.setattr("app.ai_assistant.get_hex_information", AsyncMock(return_value={"overall_rating": 75}))
+    service, answer, _ = backend([])
+    state = {}
+    asyncio.run(service.reply("Порівняй Шевченка 418 та Стрийська 115 за освітою", [], state=state))
+    assert answer.await_args.args[3:] == (AssistantIntent.COMPARE_HEXAGONS, CELL)
+    assert answer.await_args.kwargs["comparison_h3_id"] == OTHER_CELL
+    assert answer.await_args.kwargs["comparison_addresses"] == dict(places)
+    assert state["addressSelection"]["id"] == CELL
+
+
+@pytest.mark.parametrize("question,expected", [
+    ("Скільки тут зупинок за даними GTFS?", "mobility_routes"),
+    ("На якій зупинці цього гекса сісти на трамвай 4?", "transit_lines"),
+    ("Який індекс комфорту має гекс?", "hex_score"),
+    ("Які категорії формують профіль цього гекса?", "hex_overview"),
+    ("Скільки всього POI показано для гекса?", "poi"),
+    ("Яку прогалину варто усунути першою за найнижчим балом?", "infrastructure_gaps"),
+    ("Збільш вагу освіти на 1", "weights_simulation"),
+    ("Який результат, якщо транспорт для мене єдиний пріоритет?", "weights_simulation"),
+    ("What are this area’s weak spots?", "infrastructure_gaps"),
+    ("How balanced are the category scores?", "hex_score"),
+])
+def test_unambiguous_question_overrides_a_weak_embedding(question, expected):
+    service, answer, _ = backend([part(question, AssistantIntent.NEIGHBORHOOD_CONTEXT)])
+    assert chat_service.resolve(question, []).address is None
+    asyncio.run(service.reply(question, [turn(CELL)], state={}))
+    assert answer.await_args.args[3] == AssistantIntent(expected)
+
+
+def test_saved_alias_can_be_declared_after_clarification_and_recalled_after_detach(monkeypatch):
+    service, _, _ = backend([])
+    monkeypatch.setattr(chat_service, "lookup_address_cell", AsyncMock(return_value=(CELL, "Шевченка, 418")))
+    monkeypatch.setattr(chat_service, "get_hex_addresses", AsyncMock(return_value={CELL: "Шевченка, 418"}))
+    monkeypatch.setattr("app.ai_assistant.get_hex_information", AsyncMock(return_value={"overall_rating": 70}))
+    state = {}
+    q = "Назви цей гекс Дім"
+    clarification = asyncio.run(service.reply(q, [], state=state))
+    assert clarification == chat_service.NEED_CELL
+    saved = {}
+    reply = asyncio.run(service.reply("Шевченка 418", [turn(q, clarification, **state)], state=saved))
+    assert saved["hexAlias"] == "Дім" and saved["hexAliasId"] == CELL
+    history = chat_service.active_history([turn("Шевченка 418", reply, **saved)], True)
+    assert hex_context("Що тут?", history) is None
+    assert CELL in asyncio.run(service.reply("Нагадай гекс Дім", history))
+    assert CELL in asyncio.run(service.reply("Обери гекс Дім", history))
+
+
+def test_catalog_and_rankings_need_no_attachment_or_model():
+    assert "Такої категорії" in chat_service.resolve("Де категорія танковий завод?", []).answer
+    assert "тип об’єктів" in chat_service.resolve("Де категорія кінотеатр?", []).answer
+    assert "3 найкращих" in chat_service.resolve("Які три комірки міста мають найвищий комфорт?", []).question
+    assert "1 найкращих" in chat_service.resolve("Який гекс посів перше місце в місті?", []).question
+    assert "адміністративних" in chat_service.resolve("Покажи 5 найкращих районів", []).answer
+    assert "адміністративних" in chat_service.resolve("Який найкращий район у Львові?", []).answer
+
+
+def test_address_variants_preserve_the_request_and_strip_map_commands():
+    for question in ("Покажи на карті Шевченка 418", "Обери гекс Шевченка 418. Покажи аптеки поруч"):
+        assert chat_service.resolve(question, []).address == ("Шевченка", "418")
+    for question in ("Порівняй дві адреси Шевченка 418 та Стрийська 115", "Шевченка 418 і Стрийська 115"):
+        resolved = chat_service.resolve(question, [])
+        assert resolved.address == ("Шевченка", "418") and resolved.second_address == ("Стрийська", "115")
+    history = [turn("Аптеки", chat_service.NEED_CELL, activeQuestion="Аптеки", activeIntent="poi")]
+    resolved = chat_service.resolve("За адресою Шевченка 418", history)
+    assert resolved.intent == "poi" and resolved.question == "Аптеки" and resolved.address == ("Шевченка", "418")
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("вибери вулицю шевченка 418", ("вулиця шевченка", "418")),
+    ("Обери Шевченка 418", ("Шевченка", "418")),
+    ("Відкрий проспект В’ячеслава Чорновола 67-Ж", ("проспект В’ячеслава Чорновола", "67ж")),
+    ("вибери вулицю шевченка 418\\", ("вулиця шевченка", "418")),
+    ("Чорновола 67-Ж", ("Чорновола", "67ж")),
+    ("просп. В’ячеслава Чорновола, 67 ж", ("просп. В’ячеслава Чорновола", "67ж")),
+    ("Яка оцінка гекса із адресою Чорновола 67‑Ж?", ("Чорновола", "67ж")),
+    ("що є на вулиці Чорновола 67ж", ("Чорновола", "67ж")),
+])
+def test_natural_street_commands_and_house_suffixes(text, expected):
+    assert chat_service.resolve(text, []).address == expected
+
+
+def test_address_command_never_falls_back_to_the_previous_cell_on_lookup_failure(monkeypatch):
+    service, answer, _ = backend([])
+    lookup = AsyncMock(return_value=None)
+    monkeypatch.setattr(chat_service, "lookup_address_cell", lookup)
+    state = {}
+    result = asyncio.run(service.reply(
+        "Вибери ділянку за адресою: вул. Тараса Шевченка, 418", [turn(CELL)], state=state,
+    ))
+    lookup.assert_awaited_once_with("вул. Тараса Шевченка", "418")
+    assert result == chat_service.ADDRESS_NOT_FOUND and "activeHexId" not in state
+    answer.assert_not_awaited()
+    assert chat_service.resolve("Покажи гекс з оцінкою 90", []).intent == "top_hexagons"
+    assert chat_service.resolve("Обери гекс Шевченка", []).answer == chat_service.NEED_CELL
+
+
+def test_missing_location_can_be_supplied_by_address_after_an_unsuccessful_attempt(monkeypatch):
+    monkeypatch.setattr("app.ai_assistant.get_hex_information", AsyncMock(return_value={"overall_rating": 74}))
+    service, answer, db = backend([])
+    question = "Покажи аптеки поруч"
+    state = {}
+    prompt = asyncio.run(service.reply(question, [], state=state))
+    assert "H3" not in prompt and "адресу" in prompt and "Додати в чат" in prompt
+    history = [turn(question, prompt, **state)]
+    lookup = AsyncMock(side_effect=[None, (CELL, "Стрийська вулиця, 115")])
+    monkeypatch.setattr(chat_service, "lookup_address_cell", lookup)
+    retry = {}
+    clarification = asyncio.run(service.reply("Стрийська, 11", history, state=retry))
+    assert "не знайдено" in clarification and "Додати в чат" in clarification
+    answer.assert_not_awaited()
+    history.append(turn("Стрийська, 11", clarification, **retry))
+    final = {}
+    asyncio.run(service.reply("Львів, Стрийська, 115", history, state=final))
+    lookup.assert_awaited_with("Стрийська", "115")
+    assert final["activeHexId"] == CELL
+    answer.assert_awaited_once_with(
+        db, service.client, question, AssistantIntent.POI, CELL, history=history,
+        selected_address="Стрийська вулиця, 115",
+    )
+
+
+@pytest.mark.parametrize("prefix", [
+    f"Ділянка Львова (H3: {CELL}). Оцінка комфорту: 85/100. Категорії: .",
+    f"An area of Lviv (H3: {CELL}). Comfort score: 85/100. Categories: .",
+])
+def test_attaching_a_map_selection_resumes_the_pending_question(prefix):
+    service, answer, db = backend([])
+    question = "Покажи аптеки поруч"
+    state = {}
+    prompt = asyncio.run(service.reply(question, [], state=state))
+    history = [turn(question, prompt, **state)]
+    asyncio.run(service.reply(prefix + "\n\nОсь тут", history))
+    answer.assert_awaited_once_with(db, service.client, question, AssistantIntent.POI, CELL, history=history)
+
+
 def test_single_cell_followup_uses_recorded_target_after_a_two_h3_comparison():
     previous = turn(f"Порівняй гекси {CELL} та {OTHER_CELL}", activeHexId=CELL)
     assert hex_context("А які тут аптеки?", [previous]) == CELL
@@ -276,13 +434,13 @@ def test_qualified_hex_alias_does_not_match_a_poi_with_the_same_name():
     answer.assert_awaited_once_with(db, service.client, question, Intent.POI, OTHER_CELL, history=history)
 
 
-def test_confirmation_keeps_the_h3_attached_to_the_offer():
+def test_new_attachment_overrides_the_h3_attached_to_the_offer():
     service, answer, db = backend([])
     offered = "Які тут аптеки?"
     history = [turn(CELL, nextPrompt=offered, offerQuestion=offered, offerIntent="poi", offerHexId=CELL)]
     text = f"Ділянка Львова (H3: {OTHER_CELL}). Оцінка комфорту: 1/100. Категорії: Спорт: 1/100.\n\nтак"
     asyncio.run(service.reply(text, history))
-    answer.assert_awaited_once_with(db, service.client, offered, AssistantIntent.POI, CELL, history=history)
+    answer.assert_awaited_once_with(db, service.client, offered, AssistantIntent.POI, OTHER_CELL, history=history)
 
 
 def test_recovered_intent_keeps_its_original_position():
@@ -628,6 +786,20 @@ def test_next_prompt_uses_current_answer_and_explicit_context(next_prompt_client
     args = next_prompt_client.next_prompt.await_args.args
     assert args[:-1] == (question, "Оцінка 79", OTHER_CELL, [history[0]["question"]], ["Як працює OKIL?"])
     assert "Які місця є поблизу цієї ділянки?" in args[-1]
+
+
+def test_english_follow_up_with_ukrainian_history_uses_localized_catalog(next_prompt_client):
+    token = chat_service.language.set("en")
+    try:
+        state = {"activeIntent": "hex_score", "activeHexId": CELL}
+        prompt = asyncio.run(chat_service.generate_next_prompt(
+            "Why this score?", "Comfort score 79", [turn(CELL, "Оцінка 79")], state=state,
+        ))
+        assert prompt == "What places are nearby?"
+        assert state["offerIntent"] == "poi"
+        next_prompt_client.next_prompt.assert_not_awaited()
+    finally:
+        chat_service.language.reset(token)
 
 
 def test_next_prompt_can_use_previous_user_hex_but_never_model_hex(next_prompt_client):

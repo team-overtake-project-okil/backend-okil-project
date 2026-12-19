@@ -284,7 +284,8 @@ _UNRELATED_EXAMPLES = (
 EmbeddingFunction = Callable[[str], Awaitable[Sequence[float]]]
 
 _QUERY_PART_SEPARATOR = re.compile(
-    r"(?:[!?;\n]+|(?<!\d)\.|\.(?!\d))"
+    r"(?:[!?;\n]+|(?<!\bвул)(?<!\bпросп)(?<!\bпл)(?<!\bбуд)(?<!\bм)(?<!\bst)(?<!\bave)"
+    r"(?:(?<!\d)\.|\.(?!\d)))"
     r"|\b(?:а ще|також|плюс)\b"
     r"|\b(?:і|й|та)\s+(?=(?:дай|покажи|поясни|розкажи|знайди|"
     r"підкажи|скажи|напиши|опиши|порахуй|підбери)\b)",
@@ -350,6 +351,7 @@ class IntentClassifier:
         min_similarity: float | None = DEFAULT_MIN_SIMILARITY,
         *,
         unrelated_embeddings: Sequence[Sequence[float]] = (),
+        embed_many: Callable[[Sequence[str]], Awaitable[Sequence[Sequence[float]]]] | None = None,
     ) -> None:
         if min_similarity is not None and not -1.0 <= min_similarity <= 1.0:
             raise ValueError("min_similarity must be between -1 and 1")
@@ -357,6 +359,7 @@ class IntentClassifier:
             raise ValueError("An embedding is required for every supported intent")
 
         self._embed_text = embed_text
+        self._embed_many = embed_many
         self._intent_embeddings = {
             intent: _validated_vector(vector, label=f"{intent.value} intent")
             for intent, vector in intent_embeddings.items()
@@ -415,16 +418,16 @@ class IntentClassifier:
                 math.fsum(vector[index] for vector in normalized) / len(normalized)
                 for index in range(len(normalized[0]))
             )
-        return cls(embed_text, embeddings, min_similarity, unrelated_embeddings=tuple(encoded_iter))
+        return cls(embed_text, embeddings, min_similarity, unrelated_embeddings=tuple(encoded_iter), embed_many=embed_many)
 
     async def classify(self, query: str) -> IntentMatch:
         if not query.strip():
             raise ValueError("Query must not be empty")
 
-        query_embedding = _validated_vector(
-            await self._embed_text(query),
-            label="Query",
-        )
+        return self._match(await self._embed_text(query))
+
+    def _match(self, vector: Sequence[float]) -> IntentMatch:
+        query_embedding = _validated_vector(vector, label="Query")
         if len(query_embedding) != self._dimensions:
             raise ValueError(
                 "Query and intent embeddings must have the same dimensions"
@@ -449,7 +452,12 @@ class IntentClassifier:
         if not query.strip():
             raise ValueError("Query must not be empty")
 
-        ordered = tuple([ClassifiedQueryPart(part, await self.classify(part)) for part in split_query(query)])
+        parts = split_query(query)
+        if self._embed_many and len(parts) > 1:
+            vectors = await self._embed_many(parts)
+            ordered = tuple(ClassifiedQueryPart(p, self._match(v)) for p, v in zip(parts, vectors, strict=True))
+        else:
+            ordered = tuple([ClassifiedQueryPart(part, await self.classify(part)) for part in parts])
         relevant = tuple(part for part in ordered if part.match.intent is not None)
         unrelated = tuple(part.text for part in ordered if part.match.intent is None)
         return ParsedQuery(relevant, unrelated, ordered)
