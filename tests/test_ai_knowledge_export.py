@@ -13,7 +13,8 @@ def test_curated_knowledge_exports_self_contained_records_with_provenance():
     assert len(ids) == len(records)
     assert {
         "okil.overall_score", "okil.zero_score", "okil.category.health",
-        "okil.mobility.traveltime", "okil.mobility.stored", "okil.mobility.routes",
+        "okil.mobility.traveltime", "okil.mobility.stored", "okil.mobility.display_routes",
+        "okil.ai_context", "okil.assistant.map_links",
     } <= ids
     for record in records:
         assert set(record) == {"category", "content", "metadata"}

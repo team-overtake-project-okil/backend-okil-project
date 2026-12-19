@@ -128,6 +128,52 @@ def test_get_poi_information_reads_points_and_stops():
         assert "hex_table.geom" in sql
 
 
+def test_nearby_parks_have_readable_names_and_individual_distances(monkeypatch):
+    monkeypatch.setattr(hex_addresses, "get_hex_addresses", AsyncMock(return_value={}))
+    parks = [
+        {"name": "Сквер (біля вул. Шевченка Т., 386; 392; 402; 403; 404; 405; 406)", "distance_m": 271},
+        {"name": "Сквер (на вул. Величковського І., 16а)", "distance_m": 606},
+    ]
+    db = FakeDatabase([FakeResult([dict(p, type="park", category="enjoyment") for p in parks]), FakeResult([])])
+    answer = asyncio.run(answer_intent(db, None, "Які тут парки?", Intent.POI, "891e7689c8fffff"))
+    assert "- Сквер (біля вул. Т. Шевченка, 386, 392, 402–406) — 271 м" in answer
+    assert "- Сквер (на вул. І. Величковського, 16а) — 606 м" in answer
+
+
+@pytest.mark.parametrize("inside", [False, True])
+def test_park_points_are_grouped_before_chat_counts_and_formatting(inside):
+    rows = [
+        dict(type="park", category="enjoyment", park_external_id=f"park_{n:012x}_0",
+             name=f"Сквер (на вул. Шеремети П. (ділянка {n}))", park_position=b"a", distance_m=632)
+        for n in (1, 2, 3, 4, 5, 7, 8)
+    ]
+    rows.extend([
+        dict(type="park", category="enjoyment", name="Кортумова гора",
+             park_external_id=f"park_99eebb5551dc_{index}", distance_m=distance)
+        for index, distance in [(1, 1282), (0, 1428)]
+    ])
+    db = FakeDatabase([FakeResult(rows), FakeResult([])])
+    result = asyncio.run(get_poi_information(db, "891e7688077ffff", inside_cell=inside))
+    assert result["total_returned"] == 2
+    assert [(p["name"], p["distance_m"]) for p in result["objects"]] == [
+        ("Сквер на вул. П. Шеремети", 632), ("Кортумова гора", 1282),
+    ]
+    assert all("park_position" not in p and "park_external_id" not in p for p in result["objects"])
+
+
+def test_english_park_list_preserves_place_names(monkeypatch):
+    monkeypatch.setattr(hex_addresses, "get_hex_addresses", AsyncMock(return_value={}))
+    db = FakeDatabase([FakeResult([dict(name="Стрийський парк", type="park", category="enjoyment",
+                                        distance_m=271)]), FakeResult([])])
+    token = ai_assistant.language.set("en")
+    try:
+        answer = asyncio.run(answer_intent(db, None, "Show parks nearby", Intent.POI, "891e7689c8fffff"))
+        assert "**Nearby places**" in answer and "**Parks**" in answer
+        assert "Стрийський парк — 271 m" in answer
+    finally:
+        ai_assistant.language.reset(token)
+
+
 def test_poi_provider_context_prioritizes_named_and_nearby_places():
     objects = [
         {"name": f"Кафе {i}", "category_name": "Їжа", "type_name": "Кафе", "distance_m": i}
@@ -425,7 +471,8 @@ def test_groq_receives_ukrainian_category_labels_and_no_fake_mobility_score(monk
     assert "enabled" not in messages[0]["content"] + messages[-1]["content"]
 
 
-def test_groq_prompt_limits_poi_answer_to_database_rows(monkeypatch):
+@pytest.mark.parametrize("locale", ["uk", "en"])
+def test_groq_prompt_limits_poi_answer_to_database_rows(monkeypatch, locale):
     requests = []
 
     class FakeResponse:
@@ -455,21 +502,29 @@ def test_groq_prompt_limits_poi_answer_to_database_rows(monkeypatch):
     monkeypatch.setattr(ai_assistant.httpx, "AsyncClient", FakeClient)
     groq = GroqClient("test-api-key", "test-model")
 
-    asyncio.run(
-        groq.answer(
-            "Які зупинки тут є?",
-            Intent.POI,
-            {
-                "h3_id": "891e76c6db3ffff",
-                "objects": [
-                    {"name": "Inside Dental Center", "type": "dentistry"}
-                ],
-            },
-        )
-    )
+    async def reply():
+        token = ai_assistant.language.set(locale)
+        try:
+            return await groq.answer(
+                "Які зупинки тут є?",
+                Intent.POI,
+                {
+                    "h3_id": "891e76c6db3ffff",
+                    "objects": [{"name": "Inside Dental Center", "type": "dentistry"}],
+                },
+            )
+        finally:
+            ai_assistant.language.reset(token)
+
+    asyncio.run(reply())
+    instructions = requests[0]["messages"][0]["content"]
+    assert ("Write every heading, explanation and list label in English" in instructions) == (locale == "en")
 
     user_message = requests[0]["messages"][1]["content"]
-    assert "Не перелічуй типи, яких немає у списку" in user_message
+    if locale == "en":
+        assert "Only list place types present in the supplied records" in user_message
+    else:
+        assert "Не перелічуй типи, яких немає у списку" in user_message
     assert "891e76c6db3ffff" in user_message
     assert "Inside Dental Center" in user_message
 
@@ -656,7 +711,8 @@ def test_answer_intent_sends_database_pois_to_llm(monkeypatch):
     monkeypatch.setattr(hex_addresses, "get_hex_addresses", AsyncMock(return_value={}))
     observed = {}
 
-    async def get_poi_information(db, h3_id):
+    async def get_poi_information(db, h3_id, *, inside_cell):
+        assert inside_cell
         assert h3_id == "891e76c6db3ffff"
         return {
             "h3_id": h3_id,
@@ -717,7 +773,7 @@ def test_answer_intent_returns_empty_poi_result_without_calling_llm(monkeypatch)
         answer_intent(
             object(),
             UnusedGroq(),
-            "Які зупинки у цьому гексі?",
+            "Які зупинки поблизу цього гекса?",
             Intent.POI,
             "891e76c6db3ffff",
         )
@@ -807,6 +863,75 @@ def test_simulated_weights_associate_each_number_with_its_category(question, stu
     assert weights["study"] == study
     assert weights["sport"] == sport
     assert weights["health"] == 1.0
+
+
+@pytest.mark.parametrize("question,expected", [
+    ("Збільш вагу освіти на 1.", {"study": 4}),
+    ("Зменш вагу спорту на 1", {"sport": 3}),
+    ("Зменш вагу спорту до 1", {"sport": 1}),
+    ("Що буде без мобільності, але з освітою?", {"mobility": 0, "study": 3}),
+    ("Increase the education weight by 1", {"study": 4}),
+    ("Скинь мої пріоритети", ai_assistant.HexagonWeights().model_dump()),
+])
+def test_simulation_uses_current_weights_without_mutation(question, expected):
+    weights = {**ai_assistant.HexagonWeights().model_dump(), "study": 3, "sport": 4}
+    assert ai_assistant.extract_simulated_weights(question, weights) == {**weights, **expected}
+    assert weights["study"] == 3 and weights["sport"] == 4
+
+
+def test_relative_simulation_rejects_out_of_range_result():
+    with pytest.raises(ai_assistant.InvalidSimulatedWeight):
+        ai_assistant.extract_simulated_weights("Збільш вагу спорту на 2", {"sport": 4})
+
+
+def test_transport_only_simulation_never_presents_missing_data_as_zero(monkeypatch):
+    question = "Який результат, якщо транспорт для мене єдиний пріоритет?"
+    weights = ai_assistant.extract_simulated_weights(question)
+    assert weights["mobility"] == 1 and sum(weights.values()) == 1
+    monkeypatch.setattr(ai_assistant, "fetch_hexagon", AsyncMock(return_value={}))
+    monkeypatch.setattr(ai_assistant, "_mobility_scores", AsyncMock(return_value={}))
+    answer = asyncio.run(answer_intent(object(), None, question, Intent.WEIGHTS_SIMULATION, "cell"))
+    assert "недоступний" in answer and "/100" not in answer
+
+
+def test_comparison_recalculates_on_a_common_basis_when_one_mobility_lookup_fails(monkeypatch):
+    a, b = "891e7689c8fffff", "891e768b38fffff"
+    def scores(cell, enabled, rating):
+        return {"h3_id": cell, "overall_rating": rating,
+                "categories": [{"category": "mobility", "enabled": enabled, "score": 85}]}
+    lookup = AsyncMock(side_effect=[scores(a, True, 90), scores(b, False, 70), scores(a, False, 80)])
+    monkeypatch.setattr(ai_assistant, "get_hex_information", lookup)
+    monkeypatch.setattr(ai_assistant, "_retrieve_chat_knowledge", AsyncMock(return_value=[]))
+    client = Mock(answer=AsyncMock(return_value="Перша краща."))
+    asyncio.run(answer_intent(object(), client, "Порівняй", Intent.COMPARE_HEXAGONS, a,
+                              comparison_h3_id=b, comparison_addresses={a: "А", b: "Б"}))
+    assert lookup.await_args.args[1] == a and lookup.await_args.args[2]["mobility"] == 0
+    facts = client.answer.await_args.args[2]
+    assert facts["current_hex"]["overall_rating"] == 80
+    assert facts["previous_hex"]["overall_rating"] == 70
+
+
+def test_inside_area_type_filter_uses_polygon_and_excludes_other_types(monkeypatch):
+    cell = "891e7689c8fffff"
+    lookup = AsyncMock(return_value={"h3_id": cell, "objects": [
+        {"type": "pharmacy", "name": "Аптека 1", "distance_m": 20},
+        {"type": "school", "name": "Ліцей", "distance_m": 30},
+    ]})
+    monkeypatch.setattr(ai_assistant, "get_poi_information", lookup)
+    db = object()
+    answer = asyncio.run(answer_intent(db, None, "Які аптеки є в межах цього гекса?", Intent.POI, cell,
+                                       selected_address="Шевченка, 418"))
+    lookup.assert_awaited_once_with(db, cell, inside_cell=True)
+    assert "У межах ділянки" in answer and "Аптека 1" in answer and "Ліцей" not in answer
+
+
+def test_rank_difference_uses_first_two_scores(monkeypatch):
+    top = AsyncMock(return_value={"top_hexagons": [{"overall_rating": 94}, {"overall_rating": 90}]})
+    monkeypatch.setattr(ai_assistant, "get_top_hexagons_information", top)
+    answer = asyncio.run(answer_intent(object(), None, "На скільки балів друге місце відстає від першого?",
+                                       Intent.TOP_HEXAGONS, None))
+    assert top.await_args.kwargs["limit"] == 2
+    assert "**4**" in answer
 
 
 def test_textual_rank_priority_is_sent_to_the_database(monkeypatch):
@@ -975,3 +1100,20 @@ def test_infrastructure_gaps_use_all_point_and_stop_types(monkeypatch):
     type_query = str(db.statements[1])
     assert "UNION" in type_query
     assert "LIMIT" not in type_query
+
+
+def test_english_summary_and_pharmacy_hours_keep_names(monkeypatch):
+    monkeypatch.setattr(ai_assistant, "get_poi_information", AsyncMock(return_value={
+        "objects": [{"type": "pharmacy", "name": "Ліки", "distance_m": 200}],
+    }))
+    token = ai_assistant.language.set("en")
+    try:
+        summary = ai_assistant.named_hexagon_summary("Дім", {
+            "overall_rating": 92, "study": 80, "h3_id": "891e7689c8fffff",
+        })
+        assert "Area “Дім”" in summary and "Education — 80/100" in summary
+        answer = asyncio.run(answer_intent(None, None, "О котрій відкривається найближча аптека?",
+                                           Intent.POI, "891e7689c8fffff"))
+        assert "Ліки" in answer and "200 m" in answer and "opening hours" in answer
+    finally:
+        ai_assistant.language.reset(token)

@@ -11,6 +11,26 @@ _DOCUMENT = re.compile(r"^<!-- knowledge-document: (.+) -->$", re.MULTILINE)
 _CHUNK = re.compile(r"^<!-- knowledge: (.+) -->$", re.MULTILINE)
 
 
+def _sections(markdown: str):
+    fence = ""
+    section = []
+    for line in markdown.splitlines(keepends=True):
+        if fence:
+            if re.fullmatch(rf" {{0,3}}{fence[0]}{{{len(fence)},}}\s*", line):
+                fence = ""
+        elif match := re.match(r"^ {0,3}(\x60{3,}|~{3,})", line):
+            fence = match[1]
+        elif line.startswith("## "):
+            if section:
+                yield "".join(section)
+            section = [line[3:]]
+            continue
+        if section:
+            section.append(line)
+    if section:
+        yield "".join(section)
+
+
 def parse_knowledge_markdown(markdown: str, *, source: str) -> list[dict]:
     """Each H2 is one independent record; keep provenance out of embedding text."""
     documents = _DOCUMENT.findall(markdown)
@@ -23,7 +43,7 @@ def parse_knowledge_markdown(markdown: str, *, source: str) -> list[dict]:
 
     records = []
     seen_ids = set()
-    for section in re.split(r"^## ", markdown, flags=re.MULTILINE)[1:]:
+    for section in _sections(markdown):
         title, separator, body = section.partition("\n")
         comments = _CHUNK.findall(body)
         if not separator or not title.strip() or len(comments) != 1:

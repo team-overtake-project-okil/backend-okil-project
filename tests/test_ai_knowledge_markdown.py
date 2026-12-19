@@ -110,10 +110,6 @@ def test_category_of_exactly_fifty_characters_is_accepted():
     assert record["category"] == "c" * 50
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="A '## ' line inside a fenced code block is treated as a new section, so valid documents fail to parse.",
-)
 def test_heading_like_line_inside_a_code_block_does_not_split_the_section():
     body = f"{QUESTION}\n\n```markdown\n## Це приклад, а не секція\n```"
     (record,) = parse(document(section(body=body)))

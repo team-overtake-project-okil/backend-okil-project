@@ -97,6 +97,11 @@ TOPICS = LEGACY_TOPICS + (
         ("Які категорії в цій комірці набрали менше 50?", "Спорт має 35, безпека — 45. Решта категорій мають щонайменше 50."),
         ("Яку прогалину варто усунути першою за найнижчим балом?", "Пріоритетом є спортивна інфраструктура, яка має лише 35 балів."),
     )),
+    ("compare_hexagons", "compare_hexagons", (
+        ("Порівняй ділянки 891e7689c8fffff та 891e768b38fffff.", "Перша ділянка має 82 бали, друга — 76."),
+        ("Де краща освіта — 891e7689c8fffff чи 891e768b38fffff?", "За освітою друга ділянка випереджає першу на 5 балів."),
+        ("Порівняй 891e7689c8fffff і 891e768b38fffff за спортом.", "За спортом обидві ділянки мають по 70 балів."),
+    )),
 )
 
 def make_cases() -> list[dict[str, Any]]:
@@ -381,15 +386,17 @@ async def run_benchmark(output_dir: Path) -> dict[str, Any]:
 
 
 def test_benchmark_contains_three_distinct_queries_for_each_group() -> None:
+    from app.intent_classifier import Intent
+
     cases = make_cases()
-    assert len({topic[1] for topic in TOPICS if topic[1] is not None}) == 10
+    assert {topic[1] for topic in TOPICS if topic[1] is not None} == {intent.value for intent in Intent}
     assert [case["expected_parts"] for case in cases if case["expected_parts"] is not None] == [
         [None], [None, "hex_score"], [None, None],
     ]
-    assert len(cases) == 33
+    assert len(cases) == 36
     assert all(sum(case["group"] == topic[0] for case in cases) == 3 for topic in TOPICS)
     assert all(len({case["ideal_answer"] for case in cases if case["group"] == topic[0]}) == 3 for topic in TOPICS if topic[1] is not None)
-    assert len({case["question"] for case in cases}) == 33
+    assert len({case["question"] for case in cases}) == 36
 
 
 

@@ -10,6 +10,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.database import async_session_maker
 from app.jobs.validation import require_point_types
 from app.models import HexTable, Point
+from app.park_names import import_park_name
 
 urllib3.util.connection.allowed_gai_family = lambda: socket.AF_INET
 
@@ -178,6 +179,7 @@ def extract_search_query(name: str, loc: str, city: str) -> str:
         rest = re.sub(r"\b(ген|акад|проф|гет)\.", "", rest)
         rest = re.sub(r"\b[А-ЯІЇЄҐ]\.", "", rest)
         rest = re.sub(r"\s+", " ", rest).strip(" ,.-")
+        rest = re.sub(r"\s+,", ",", rest)
         if rest:
             rest = _normalize_street_case(rest)
             return f"{prefix} {rest}, {city}"
@@ -433,7 +435,7 @@ def parse(excel_path: str, strict_mappings: bool = True):
         uid_counts[base_uid] += 1
         row_uid = base_uid if uid_counts[base_uid] == 1 else f"{base_uid}_{uid_counts[base_uid]}"
 
-        display_name = raw_name if len(raw_name) > 8 else f"{raw_name} ({loc[:60]})".strip()
+        display_name = import_park_name(raw_name, loc)
         coords_list = []
         status = "not_found"
 
