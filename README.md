@@ -312,6 +312,28 @@ messages before they reach the application, run Uvicorn with
 with code `1009` for messages over the limit.
 
 
+## AI chat benchmark
+
+[The benchmark](tests/ai_benchmark_cases.json) contains 20 Ukrainian turns in
+seven independent conversations covering all 11 intents. Each conversation
+passes completed answers and chat state into the next turn. The two map cells
+are in Lviv. Sport has weight 3, food is off, and mobility is enabled for the
+transport score question. All other weights are 1.
+
+Run `python -m pytest tests/test_ai_benchmark.py -q` for offline checks.
+Run `python tests/test_ai_benchmark.py` from the repository root for the live
+benchmark with the [chat configuration](docs/chat_ai_integration.md). The
+live run reads PostgreSQL, calls the configured providers and writes
+`results.json` and two SVGs to `reports/ai_benchmark/`. Use `--output` to
+choose another directory. The tracked files under `tests/reports/ai_benchmark/`
+are historical results for the previous 33 questions.
+
+Reference answers use data read at the start of the run. Travel times can
+change during a run. Inspect `failed_checks` alongside the answers. Intent
+accuracy measures the final chat decision, including follow-ups. Cosine
+similarity measures wording and meaning. A matching number alone cannot
+establish that the assistant attributed it to the correct category.
+
 ## Hex debugger
 
 Set DEBUG_ENABLED=true, DEBUG_USER and DEBUG_PASSWORD in the backend environment and restart the API. Use a team credential over HTTPS on shared deployments. The frontend route is /admin/hex-debug and needs the usual API URL and Mapbox token. Configure the frontend host to serve index.html at this path. The debugger reads the current point, stop, route and hexagon data. Its POST requests calculate temporary scores.
