@@ -2,6 +2,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from asyncpg import InvalidPasswordError
 from httpx import ASGITransport, AsyncClient
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy.exc import OperationalError
@@ -10,6 +11,7 @@ from sqlalchemy.exc import OperationalError
 @pytest.mark.parametrize("failure, status", [
     (None, 200),
     ("postgres", 503),
+    ("login", 503),
     ("redis", 503),
     ("timeout", 503),
 ])
@@ -23,6 +25,8 @@ def test_readiness(monkeypatch, failure, status):
     ping = AsyncMock(return_value=True)
     monkeypatch.setattr(main, "engine", engine)
     monkeypatch.setattr(main.app.state.redis, "ping", ping)
+    if failure == "login":
+        engine.connect.return_value.__aenter__.side_effect = InvalidPasswordError("private")
     if failure == "postgres":
         execute.side_effect = OperationalError(None, None, Exception("private"))
     if failure == "redis":
@@ -35,7 +39,10 @@ def test_readiness(monkeypatch, failure, status):
             response = await client.get("/readyz")
         assert response.status_code == status
         assert response.content == b""
-        execute.assert_awaited_once()
+        if failure == "login":
+            execute.assert_not_awaited()
+        else:
+            execute.assert_awaited_once()
         if status == 200:
             ping.assert_awaited_once()
 

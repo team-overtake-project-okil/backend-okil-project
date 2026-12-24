@@ -3,11 +3,11 @@ import asyncio
 
 from sqlalchemy import text
 
-import app.models
+import app.models  # Register mapped tables before calling create_all.
 from app.database import Base, engine
 
 
-async def initialize_schema():
+async def initialize_schema() -> None:
     async with engine.begin() as conn:
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS postgis;"))
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS h3;"))
@@ -18,7 +18,7 @@ async def initialize_schema():
         ))
 
 
-async def main():
+async def main() -> None:
     try:
         await initialize_schema()
     finally:

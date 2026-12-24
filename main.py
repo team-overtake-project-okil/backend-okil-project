@@ -1,20 +1,22 @@
 import asyncio
 
+import asyncpg
 from fastapi import FastAPI, Response
-from redis.exceptions import RedisError
-from sqlalchemy.exc import SQLAlchemyError
 from fastapi.middleware.cors import CORSMiddleware
 from redis.asyncio import Redis
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
+from redis.exceptions import RedisError
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+
 from app.chat_sessions import ChatSessionStore
 from app.config import settings
 from app.database import engine
 from app.init_db import initialize_schema
 from app.request_timing import RequestTimingMiddleware
-import app.models
 from routers.chat import router as chat_router
+from routers.debug import router as debug_router
 from routers.mobility_places import router as mobility_places_router
 from routers.points import router as points_router
 from routers.routes import router as routes_router
@@ -22,7 +24,7 @@ from routers.stops import router as stops_router
 from routers.point_types import router as point_types_router
 from routers.hexagons import router as hexagons_router
 
-from routers.debug import router as debug_router
+READINESS_TIMEOUT_SECONDS = 3
 
 if settings.DEBUG_ENABLED and not (settings.DEBUG_USER and settings.DEBUG_PASSWORD):
     raise RuntimeError('Configure debug credentials before enabling debug endpoints')
@@ -54,17 +56,17 @@ app.include_router(hexagons_router)
 app.include_router(chat_router)
 app.include_router(mobility_places_router)
 
+
 @app.get("/readyz", include_in_schema=False)
-async def readiness():
+async def readiness() -> Response:
     try:
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(READINESS_TIMEOUT_SECONDS):
             async with engine.connect() as conn:
                 await conn.execute(text("SELECT 1"))
-            if await app.state.redis.ping():
-                return Response(status_code=200)
-    except (SQLAlchemyError, RedisError, OSError, TimeoutError):
-        pass
-    return Response(status_code=503)
+            ready = await app.state.redis.ping()
+    except (SQLAlchemyError, asyncpg.PostgresError, asyncpg.InterfaceError, RedisError, OSError):
+        ready = False
+    return Response(status_code=200 if ready else 503)
 
 
 @app.on_event("startup")
