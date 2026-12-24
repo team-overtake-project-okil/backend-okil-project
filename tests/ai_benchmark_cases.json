@@ -1,0 +1,188 @@
+[
+  {
+    "group": "Проєкт",
+    "question": "Що таке OKIL?",
+    "intent": "project_info",
+    "ideal_answer": "Окіл допомагає обрати місце для життя у Львові. Виберіть ділянку на карті, щоб побачити її загальний бал, оцінки за категоріями та доступні поруч заклади."
+  },
+  {
+    "group": "Проєкт",
+    "question": "Як пріоритети категорій впливають на загальну оцінку в OKIL?",
+    "intent": "project_info",
+    "ideal_answer": "Категорії з більшою вагою сильніше впливають на загальний бал. Вага нуль виключає категорію з розрахунку, тому ви можете налаштувати оцінку під власні потреби."
+  },
+  {
+    "group": "Квартири",
+    "question": "Опиши цю ділянку для родини зі школярем",
+    "intent": "hex_overview",
+    "selected": "home",
+    "scores": [
+      "home_total",
+      "home_study"
+    ],
+    "ideal_answer": "Загальна оцінка першої ділянки становить {home_total}/100, а освіта отримала {home_study}/100. {home_school} {home_kindergarten}"
+  },
+  {
+    "group": "Квартири",
+    "question": "А тут?",
+    "intent": "hex_overview",
+    "selected": "other",
+    "scores": [
+      "other_total",
+      "other_study"
+    ],
+    "ideal_answer": "Для другої квартири загальна оцінка ділянки становить {other_total}/100. Бал за освіту складає {other_study}/100. {other_school} {other_kindergarten}"
+  },
+  {
+    "group": "Квартири",
+    "question": "Порівняй цю ділянку з попередньою за освітою",
+    "intent": "compare_hexagons",
+    "expected_cell": "other",
+    "compare_to": "home",
+    "scores": [
+      "other_study",
+      "home_study"
+    ],
+    "ideal_answer": "За освітою поточна [ділянка](/?hex=891e7689e8fffff#map) отримала {other_study}/100, а попередня [ділянка](/?hex=891e768912fffff#map) отримала {home_study}/100. {study_comparison}"
+  },
+  {
+    "group": "Квартири",
+    "question": "Порівняй цю ділянку з попередньою за загальним балом, поясни різницю",
+    "intent": "compare_hexagons",
+    "expected_cell": "other",
+    "compare_to": "home",
+    "scores": [
+      "other_total",
+      "home_total"
+    ],
+    "ideal_answer": "З поточними пріоритетами [друга квартира](/?hex=891e7689e8fffff#map) отримала {other_total}/100, [перша квартира](/?hex=891e768912fffff#map) отримала {home_total}/100. {total_comparison}"
+  },
+  {
+    "group": "Поруч",
+    "question": "Де найближча аптека та супермаркет?",
+    "intent": "poi",
+    "selected": "home",
+    "distances": [
+      "pharmacy",
+      "supermarket"
+    ],
+    "ideal_answer": "{pharmacy} {supermarket} Для обох місць відстань вимірюється від центру вибраної ділянки. Довжина пішохідного маршруту може відрізнятися."
+  },
+  {
+    "group": "Поруч",
+    "question": "О котрій зачиняється найближча аптека?",
+    "intent": "poi",
+    "expected_cell": "home",
+    "distances": [
+      "pharmacy"
+    ],
+    "behavior": "no_hours",
+    "ideal_answer": "{pharmacy} У базі немає годин роботи аптек. Перед візитом уточніть час закриття безпосередньо в аптеці."
+  },
+  {
+    "group": "Поруч",
+    "question": "Яких місць для дозвілля бракує поблизу цієї ділянки?",
+    "intent": "infrastructure_gaps",
+    "selected": "home",
+    "ideal_answer": "{missing_leisure} Висновок стосується місць, внесених до каталогу Околу в межах радіуса пошуку навколо ділянки."
+  },
+  {
+    "group": "Поруч",
+    "question": "Чи є поряд сусідні ділянки з вищою оцінкою?",
+    "intent": "neighborhood_context",
+    "selected": "home",
+    "scores": [
+      "home_total"
+    ],
+    "ideal_answer": "Оцінка вибраної ділянки становить {home_total}/100. Для порівняння розглянуто перше кільце сусідніх ділянок із тими самими пріоритетами. {neighbors}"
+  },
+  {
+    "group": "Пріоритети",
+    "question": "Який тут загальний бал і які категорії найслабші?",
+    "intent": "hex_score",
+    "selected": "home",
+    "scores": [
+      "home_total"
+    ],
+    "ideal_answer": "Загальний бал вибраної ділянки становить {home_total}/100. Серед увімкнених категорій найнижчі оцінки мають {weakest}."
+  },
+  {
+    "group": "Пріоритети",
+    "question": "Встанови вагу освіти 4, а спорту 0 для цього гекса",
+    "intent": "weights_simulation",
+    "selected": "home",
+    "scores": [
+      "home_total",
+      "family_total"
+    ],
+    "ideal_answer": "Поточна оцінка становить {home_total}/100. Якщо надати освіті вагу 4 та виключити спорт, результат становитиме {family_total}/100. {family_change}"
+  },
+  {
+    "group": "Пріоритети",
+    "question": "Врахуй тільки освіту і спорт з однаковими вагами",
+    "intent": "weights_simulation",
+    "selected": "home",
+    "scores": [
+      "home_total",
+      "pair_total"
+    ],
+    "ideal_answer": "Початковий бал ділянки становить {home_total}/100. Якщо врахувати лише освіту та спорт з однаковими вагами, отримаємо {pair_total}/100. {pair_change}"
+  },
+  {
+    "group": "Транспорт",
+    "question": "Яка тут оцінка мобільності для поїздок громадським транспортом?",
+    "intent": "mobility_routes",
+    "selected": "other",
+    "mobility": true,
+    "ideal_answer": "{mobility} Для оцінки доступності вибраної ділянки враховується час поїздки до визначених точок призначення."
+  },
+  {
+    "group": "Транспорт",
+    "question": "Де найближча зупинка громадського транспорту?",
+    "intent": "poi",
+    "selected": "other",
+    "distances": [
+      "gtfs_stop"
+    ],
+    "ideal_answer": "{stop} Відстань до зупинки вказана від центру обраної ділянки. Щоб спланувати дорогу, перевірте розташування зупинки на карті."
+  },
+  {
+    "group": "Транспорт",
+    "question": "Які маршрути проходять через зупинки поблизу цієї ділянки?",
+    "intent": "transit_lines",
+    "selected": "other",
+    "ideal_answer": "Окіл групує маршрути громадського транспорту за зупинками поруч із вибраною ділянкою. За даними транспортного каталогу отримано такий перелік.\n{lines}"
+  },
+  {
+    "group": "Рейтинг",
+    "question": "Покажи 3 найкращих гексів за освітою з оцінкою щонайменше 70",
+    "intent": "top_hexagons",
+    "ranking": "top",
+    "ideal_answer": "Вибрано до трьох ділянок з найвищими оцінками за освіту. До списку потрапляють ділянки, що мають щонайменше 70 балів.\n{top}"
+  },
+  {
+    "group": "Рейтинг",
+    "question": "А тепер 2 найгірших",
+    "intent": "top_hexagons",
+    "ranking": "bottom",
+    "ideal_answer": "Серед ділянок, які набрали щонайменше 70 балів за освіту, обрано до двох з найнижчими оцінками. Бал зростає від першої до другої.\n{bottom}"
+  },
+  {
+    "group": "Межі",
+    "question": "Напиши рецепт медівника",
+    "intent": null,
+    "behavior": "unrelated",
+    "ideal_answer": "Я можу допомогти з вибором ділянки у Львові, пояснити оцінки Околу або знайти найближчі заклади на карті. Запитайте про місце, де плануєте жити."
+  },
+  {
+    "group": "Межі",
+    "question": "Склади вірш про море. Який бал за спорт має ця ділянка?",
+    "intent": "hex_score",
+    "behavior": "mixed",
+    "selected": "home",
+    "scores": [
+      "home_sport"
+    ],
+    "ideal_answer": "Оцінка спорту для вибраної ділянки становить {home_sport}/100. Для порівняння зі своїми потребами перевірте, які спортивні об’єкти є поблизу."
+  }
+]

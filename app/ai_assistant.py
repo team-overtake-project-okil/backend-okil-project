@@ -314,6 +314,8 @@ class GroqClient:
                 {"role": "assistant", "content": turn["answer"]},
             ))
         facts = model_poi_context(context, question)
+        if facts.get("knowledge_fragments") == []:
+            facts = {key: value for key, value in facts.items() if key != "knowledge_fragments"}
         if intent in RATING_INTENTS:
             facts = model_rating_context(facts)
         messages.append({

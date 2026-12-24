@@ -24,10 +24,7 @@ def format_distance(distance: float) -> str:
 
 # Older imports can still supply type codes outside the current catalogue.
 LEGACY_TYPE_LANGUAGE = {
-    "entertainment": (
-        "розважальний заклад", "розважальні заклади", "розважальних закладів",
-        "найближчий", "розважального закладу",
-    ),
+    "entertainment": TYPE_LANGUAGE["Розваги"],
     "theater": ("театр", "театри", "театрів", "найближчий", "театру"),
     "park": ("парк", "парки", "парків", "найближчий", "парку"),
 }

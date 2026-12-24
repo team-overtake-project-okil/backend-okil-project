@@ -389,7 +389,7 @@ JSON-коментар під заголовком містить метадан�
 не визначає бал поїздки.
 
 ## Окіл: маршрути до вибраних місць
-<!-- knowledge: {"id":"okil.mobility.display_routes","category":"mobility","sources":["routers/hexagons.py","app/traveltime_routes_service.py","app/mobility_score_service.py"]} -->
+<!-- knowledge: {"id":"okil.mobility.routes","category":"mobility","sources":["routers/hexagons.py","app/traveltime_routes_service.py","app/mobility_score_service.py"]} -->
 
 Питання: Звідки береться маршрут? Чому бал є, а лінії маршруту немає?
 Чи видно, коли приїде мій автобус?
