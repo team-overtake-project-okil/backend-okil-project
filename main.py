@@ -1,4 +1,8 @@
-from fastapi import FastAPI
+import asyncio
+
+from fastapi import FastAPI, Response
+from redis.exceptions import RedisError
+from sqlalchemy.exc import SQLAlchemyError
 from fastapi.middleware.cors import CORSMiddleware
 from redis.asyncio import Redis
 from redis.asyncio.retry import Retry
@@ -6,7 +10,8 @@ from redis.backoff import NoBackoff
 from sqlalchemy import text
 from app.chat_sessions import ChatSessionStore
 from app.config import settings
-from app.database import engine, Base
+from app.database import engine
+from app.init_db import initialize_schema
 from app.request_timing import RequestTimingMiddleware
 import app.models
 from routers.chat import router as chat_router
@@ -49,22 +54,23 @@ app.include_router(hexagons_router)
 app.include_router(chat_router)
 app.include_router(mobility_places_router)
 
+@app.get("/readyz", include_in_schema=False)
+async def readiness():
+    try:
+        async with asyncio.timeout(3):
+            async with engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+            if await app.state.redis.ping():
+                return Response(status_code=200)
+    except (SQLAlchemyError, RedisError, OSError, TimeoutError):
+        pass
+    return Response(status_code=503)
+
+
 @app.on_event("startup")
 async def on_startup():
-    if not settings.DB_INIT_ON_STARTUP:
-        return
-    print("Створення таблиць у базі даних (асинхронно)...")
-    async with engine.begin() as conn:
-        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS postgis;"))
-        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS h3;"))
-        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
-
-        await conn.run_sync(Base.metadata.create_all)
-        # create_all не додає колонки в уже існуючу таблицю.
-        await conn.execute(text(
-            "ALTER TABLE stops ADD COLUMN IF NOT EXISTS name VARCHAR(255);"
-        ))
-    print("Готово!")
+    if settings.DB_INIT_ON_STARTUP:
+        await initialize_schema()
 
 
 @app.on_event("startup")

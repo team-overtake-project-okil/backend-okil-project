@@ -1,15 +1,24 @@
 import asyncio
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 
 def test_existing_database_can_start_without_schema_writes(monkeypatch):
     monkeypatch.setenv("DB_URL", "postgresql+asyncpg://test:test@127.0.0.1/test")
     import main
     monkeypatch.setattr(main.settings, "DB_INIT_ON_STARTUP", False)
-    engine = Mock()
-    monkeypatch.setattr(main, "engine", engine)
+    initialize = AsyncMock()
+    monkeypatch.setattr(main, "initialize_schema", initialize)
     asyncio.run(main.on_startup())
-    engine.begin.assert_not_called()
+    initialize.assert_not_awaited()
+
+
+def test_startup_can_still_prepare_a_new_database(monkeypatch):
+    import main
+    monkeypatch.setattr(main.settings, "DB_INIT_ON_STARTUP", True)
+    initialize = AsyncMock()
+    monkeypatch.setattr(main, "initialize_schema", initialize)
+    asyncio.run(main.on_startup())
+    initialize.assert_awaited_once()
 
 
 def test_chat_preload_is_opt_in(monkeypatch):

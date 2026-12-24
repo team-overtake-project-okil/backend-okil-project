@@ -1,5 +1,7 @@
 # backend-okil-project
 
+[Деплой, тестування й відкат на Render](docs/render-deploy.md)
+
 After downloading and opening in code redactor
 
 -paste command pip install -r requirements.txt in terminal 
