@@ -4,11 +4,34 @@ import argparse
 import json
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 DEFAULT_SOURCE = Path(__file__).resolve().parents[1] / "docs" / "ai_context.md"
 _DOCUMENT = re.compile(r"^<!-- knowledge-document: (.+) -->$", re.MULTILINE)
 _CHUNK = re.compile(r"^<!-- knowledge: (.+) -->$", re.MULTILINE)
+
+
+def _sections(markdown: str) -> Iterator[str]:
+    """Split on H2 headings outside Markdown code fences."""
+    fence = ""
+    section = []
+    for line in markdown.splitlines(keepends=True):
+        if fence:
+            marker = line.strip()
+            if marker.startswith(fence) and not marker.strip(fence[0]):
+                fence = ""
+        elif match := re.match(r" {0,3}(`{3,}|~{3,})", line):
+            fence = match.group(1)
+        elif line.startswith("## "):
+            if section:
+                yield "".join(section)
+            section = [line[3:]]
+            continue
+        if section:
+            section.append(line)
+    if section:
+        yield "".join(section)
 
 
 def parse_knowledge_markdown(markdown: str, *, source: str) -> list[dict]:
@@ -23,7 +46,7 @@ def parse_knowledge_markdown(markdown: str, *, source: str) -> list[dict]:
 
     records = []
     seen_ids = set()
-    for section in re.split(r"^## ", markdown, flags=re.MULTILINE)[1:]:
+    for section in _sections(markdown):
         title, separator, body = section.partition("\n")
         comments = _CHUNK.findall(body)
         if not separator or not title.strip() or len(comments) != 1:
