@@ -4,7 +4,6 @@ import argparse
 import json
 import re
 import sys
-from collections.abc import Iterator
 from pathlib import Path
 
 DEFAULT_SOURCE = Path(__file__).resolve().parents[1] / "docs" / "ai_context.md"
@@ -12,16 +11,15 @@ _DOCUMENT = re.compile(r"^<!-- knowledge-document: (.+) -->$", re.MULTILINE)
 _CHUNK = re.compile(r"^<!-- knowledge: (.+) -->$", re.MULTILINE)
 
 
-def _sections(markdown: str) -> Iterator[str]:
-    """Split on H2 headings outside Markdown code fences."""
+def _sections(markdown: str):
     fence = ""
     section = []
     for line in markdown.splitlines(keepends=True):
         if fence:
             if re.fullmatch(rf" {{0,3}}{fence[0]}{{{len(fence)},}}\s*", line):
                 fence = ""
-        elif match := re.match(r" {0,3}(`{3,}|~{3,})", line):
-            fence = match.group(1)
+        elif match := re.match(r"^ {0,3}(\x60{3,}|~{3,})", line):
+            fence = match[1]
         elif line.startswith("## "):
             if section:
                 yield "".join(section)

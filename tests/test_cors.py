@@ -1,19 +1,15 @@
 import asyncio
-import runpy
-from pathlib import Path
+import importlib
 
 import pytest
 
 
 @pytest.fixture
 def app(monkeypatch):
-    # Build a fresh app even when another test has already imported main.
+    # Import the real application without connecting to a database or running startup.
     monkeypatch.setenv("DB_URL", "postgresql+asyncpg://test:test@localhost/test")
-    from app.config import settings
-
-    monkeypatch.setattr(settings, "DEBUG_ENABLED", False)
-    monkeypatch.setattr(settings, "CORS_ORIGINS", ["http://localhost:5173"])
-    return runpy.run_path(str(Path(__file__).resolve().parents[1] / "main.py"))["app"]
+    monkeypatch.setenv("CORS_ORIGINS", '["http://localhost:5173"]')
+    return importlib.import_module("main").app
 
 
 def request(app, method, origin, requested_method=None):

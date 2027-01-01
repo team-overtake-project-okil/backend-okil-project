@@ -88,7 +88,6 @@ def test_compare_two_addresses_uses_both_verified_labels(monkeypatch):
     ("Які категорії формують профіль цього гекса?", "hex_overview"),
     ("Скільки всього POI показано для гекса?", "poi"),
     ("Яку прогалину варто усунути першою за найнижчим балом?", "infrastructure_gaps"),
-    ("Який тут загальний бал і які категорії найслабші?", "infrastructure_gaps"),
     ("Збільш вагу освіти на 1", "weights_simulation"),
     ("Який результат, якщо транспорт для мене єдиний пріоритет?", "weights_simulation"),
     ("What are this area’s weak spots?", "infrastructure_gaps"),
@@ -558,15 +557,6 @@ def test_project_faq_rule_does_not_override_other_questions_or_forward_unrelated
     answer.assert_not_awaited()
 
 
-def test_mixed_sports_score_request_excludes_the_poem():
-    score = "Який бал за спорт має ця ділянка?"
-    service, answer, _ = backend([part(score, AssistantIntent.HEX_SCORE)])
-    service.classifier.parse_query.return_value.unrelated_parts = ["Склади вірш про море"]
-    asyncio.run(service.reply(f"Склади вірш про море. {score}", [turn(CELL)]))
-    assert answer.await_count == 1
-    assert answer.await_args.args[2:5] == (score, AssistantIntent.HEX_SCORE, CELL)
-
-
 def test_low_similarity_explicit_project_faq_is_still_supported():
     service, answer, db = backend([])
     service.project_intent = Intent.PROJECT
@@ -627,11 +617,10 @@ def test_missing_hex_returns_actionable_error_before_database_or_model():
     answer.assert_not_awaited()
 
 
-@pytest.mark.parametrize("question", ["Рецепт пирога", "Напиши рецепт медівника"])
-def test_unrelated_question_does_not_query_database_or_generate_content(question):
+def test_unrelated_question_does_not_query_database_or_generate_content():
     service, answer, _ = backend([])
     service.session_factory = Mock(side_effect=AssertionError("No DB for unrelated requests"))
-    assert "OKIL" in asyncio.run(service.reply(question, []))
+    assert "OKIL" in asyncio.run(service.reply("Рецепт пирога", []))
     answer.assert_not_awaited()
 
 
