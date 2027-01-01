@@ -267,7 +267,7 @@ def test_pharmacy_hours_and_schools_do_not_list_unrequested_places(pipeline):
 def test_project_question_needs_no_h3_context(pipeline):
     assert pipeline.reply("Розкажи про проєкт") == "AI:project_info"
     pipeline.services[Intent.PROJECT_INFO].assert_awaited_once_with(
-        pipeline.knowledge_db, one_hot(INTENT_AXIS[Intent.PROJECT_INFO]),
+        pipeline.knowledge_db, tuple(one_hot(INTENT_AXIS[Intent.PROJECT_INFO])),
     )
 
 
@@ -300,8 +300,11 @@ def test_embedding_failure_for_merged_questions_keeps_both_answers(pipeline, mon
     answer = pipeline.reply(f"Поясни оцінку {CELL}. Яка оцінка? Які місця поруч?")
 
     assert answer == "AI:hex_score\n\nAI:poi"
-    assert embed.await_count == 2
-    pipeline.services["knowledge"].assert_not_awaited()
+    # Only the merged question needs a fresh vector. POI reuses its classifier vector.
+    assert embed.await_count == 1
+    pipeline.services["knowledge"].assert_awaited_once_with(
+        pipeline.knowledge_db, tuple(one_hot(INTENT_AXIS[Intent.POI])),
+    )
 
 
 def test_project_knowledge_failure_keeps_other_answer(pipeline):
@@ -367,3 +370,18 @@ def test_failure_of_the_model_is_not_hidden_as_an_answer(pipeline):
     pipeline.groq.answer.side_effect = RuntimeError("Groq returned HTTP 503")
     with pytest.raises(RuntimeError):
         pipeline.reply("Розкажи про проєкт")
+
+
+@pytest.mark.parametrize("question", [
+    "Як обрати ділянку для життя?", "Що означають оцінки категорій?",
+    "How do I choose an area to live in?", "What do the category scores mean?",
+])
+@pytest.mark.parametrize("lookup_fails", [False, True])
+def test_starter_uses_model_without_selected_area(pipeline, question, lookup_fails):
+    if lookup_fails:
+        pipeline.services[Intent.PROJECT_INFO].side_effect = TimeoutError()
+    assert pipeline.reply(question) == "AI:project_info"
+    pipeline.groq.answer.assert_awaited_once()
+    prompt, intent, context = pipeline.groq.answer.await_args.args
+    assert (prompt, intent) == (question, Intent.PROJECT_INFO)
+    assert context["knowledge_fragments"]

@@ -14,6 +14,12 @@ MAX_SESSION_TURNS = 15
 T = TypeVar("T")
 
 
+class AddressSelection(TypedDict):
+    id: str
+    address: str
+    score: int
+
+
 class ChatTurn(TypedDict):
     requestId: str
     question: str
@@ -23,6 +29,8 @@ class ChatTurn(TypedDict):
     activeQuestion: NotRequired[str]
     activeIntent: NotRequired[str]
     activeHexId: NotRequired[str]
+    locationCleared: NotRequired[bool]
+    addressSelection: NotRequired[AddressSelection]
     hexAlias: NotRequired[str]
     hexAliasId: NotRequired[str]
     offerQuestion: NotRequired[str]

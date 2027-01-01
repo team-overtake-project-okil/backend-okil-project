@@ -13,12 +13,12 @@ from redis.exceptions import RedisError
 
 from app.chat_protocol import ChatProtocolError, parse_message, parse_question, parse_request_id, parse_session_token
 from app.chat_service import (
-    REPLY_TIMEOUT_SECONDS, ChatReplyError, checked_prompt_history, generate_next_prompt, generate_reply,
+    REPLY_TIMEOUT_SECONDS, ChatReplyError, active_history, checked_prompt_history, generate_next_prompt, generate_reply,
 )
 from app.chat_sessions import MAX_SESSION_TURNS, ChatSessionError, ChatSessionStore, ChatTurn
 from app.config import settings
 from app.mobility_transport import mobility_modes
-from app.chat_dialogue import NEED_CELL
+from app.chat_dialogue import ADDRESS_NOT_FOUND, ADDRESS_NOT_FOUND_EN, LOCATION_PROMPTS, NEED_CELL_EN, language
 from app.schemas import HexagonWeights
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from typing import Annotated
@@ -46,7 +46,23 @@ logger = logging.getLogger(__name__)
 SendEvent = Callable[[dict[str, object]], Awaitable[None]]
 
 
-async def send_error(send: SendEvent, code: str, message: str, request_id: str | None = None) -> None:
+ENGLISH_ERRORS = {
+    "invalid_context": NEED_CELL_EN,
+    "context_required": NEED_CELL_EN,
+    "invalid_weights": "Check the category weights. Use numbers from 0 to 5.",
+    "invalid_mobility": "Check your transport settings and destination addresses.",
+    "ai_failed": "The assistant could not generate a reply. Try again.",
+    "ai_unavailable": "The assistant is temporarily unavailable. Try again later.",
+    "ai_rate_limited": "The assistant has reached a temporary usage limit. Try again later.",
+    "ai_context_too_large": "This conversation is too long. Shorten your question or start a new chat.",
+    "ai_output_limit": "The answer was too long. Try asking for a shorter summary.",
+    "session_limit_reached": f"You’ve reached the limit of {MAX_SESSION_TURNS} questions. Clear the chat to start again.",
+}
+
+
+async def send_error(send: SendEvent, code: str, message: str, request_id: str | None = None, *, locale: str = "uk") -> None:
+    if locale == "en":
+        message = ENGLISH_ERRORS.get(code, message)
     await send({"type": "error", "requestId": request_id, "code": code, "message": message})
 
 
@@ -64,14 +80,20 @@ async def run_reply(
     stream: bool = False,
     weights: dict[str, float] | None = None,
     mobility: dict | None = None,
+    clear_location: bool = False,
+    locale: str = "uk",
 ) -> None:
     attempt = secrets.token_hex(16)
+    context = [weights, mobility]
+    if clear_location or locale != "uk":
+        context.extend([clear_location, locale])
     request_context = hashlib.sha256(
-        json.dumps([weights, mobility], sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(context, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     # A cancelled Redis write may already have applied. Release only our own attempt.
     needs_cleanup = True
     error: tuple[str, str] | None = None
+    language_token = language.set(locale)
     try:
         history, answer = await store.begin(
             token, request_id, question, attempt, REPLY_TIMEOUT_SECONDS + 30, request_context=request_context,
@@ -81,6 +103,8 @@ async def run_reply(
         next_prompt = None
         await send({"type": "message.accepted", "requestId": request_id})
         if answer is None:
+            turn_count = len(history)
+            history = active_history(history, clear_location)
             await send({"type": "answer.status", "requestId": request_id, "stage": "generating"})
             deadline = asyncio.get_running_loop().time() + REPLY_TIMEOUT_SECONDS
             state = {}
@@ -104,7 +128,10 @@ async def run_reply(
                 logger.error("Chat reply generation failed (%s)", type(exc).__name__)
                 raise ChatSessionError("reply_failed", "The reply could not be prepared.") from None
 
-            if len(history) + 1 < MAX_SESSION_TURNS and not state.get("social") and answer != NEED_CELL:
+            if (clear_location or answer in (ADDRESS_NOT_FOUND, ADDRESS_NOT_FOUND_EN)
+                    or (answer in LOCATION_PROMPTS and state.get("activeIntent") == "select_address")):
+                state["locationCleared"] = True
+            if turn_count + 1 < MAX_SESSION_TURNS and not state.get("social") and answer not in LOCATION_PROMPTS:
                 prompt_options = {}
                 prompt_history = history
                 if state.get("activeQuestion"):
@@ -121,8 +148,14 @@ async def run_reply(
             await store.complete(token, attempt, turn)
             needs_cleanup = False
         else:
-            next_prompt = next(turn.get("nextPrompt") for turn in history if turn["requestId"] == request_id)
+            turn = next(item for item in history if item["requestId"] == request_id)
+            answer = turn["answer"]
+            next_prompt = turn.get("nextPrompt")
         event: dict[str, object] = {"type": "answer.completed", "requestId": request_id, "text": answer}
+        if "addressSelection" in turn:
+            event["addressSelection"] = turn["addressSelection"]
+        if turn.get("locationCleared"):
+            event["locationCleared"] = True
         if next_prompt is not None:
             event["nextPrompt"] = next_prompt
         await send(event)
@@ -133,13 +166,14 @@ async def run_reply(
     except RedisError:
         error = ("storage_unavailable", "Chat storage is temporarily unavailable.")
     finally:
+        language.reset(language_token)
         if needs_cleanup:
             with suppress(ChatSessionError, RedisError):
                 await store.abort(token, attempt)
 
     if error:
         with suppress(WebSocketDisconnect):
-            await send_error(send, *error, request_id=request_id)
+            await send_error(send, *error, request_id=request_id, locale=locale)
 
 
 @router.websocket("/ws/chat")
@@ -165,6 +199,7 @@ async def chat_websocket(websocket: WebSocket) -> None:
                 return
 
             request_id = None
+            locale = "uk"
             try:
                 payload = parse_message(frame.get("text"))
                 if payload.get("type") == "session.clear":
@@ -210,6 +245,7 @@ async def chat_websocket(websocket: WebSocket) -> None:
                     await send({"type": "session.ready", "sessionToken": token, "history": history, **unfinished})
                     continue
 
+                locale = "en" if payload.get("language") == "en" else "uk"
                 request_id, question = parse_question(payload)
                 mobility = None
                 if "mobility" in payload:
@@ -238,11 +274,13 @@ async def chat_websocket(websocket: WebSocket) -> None:
                 reply_task = asyncio.create_task(run_reply(
                     store, token, request_id, question, send, stream=payload.get("stream") is True,
                     weights=weights, mobility=mobility,
+                    clear_location=payload.get("clearLocation") is True,
+                    locale=locale,
                 ))
             except ChatProtocolError as exc:
                 await send_error(send, exc.code, str(exc), exc.request_id)
             except ChatSessionError as exc:
-                await send_error(send, exc.code, str(exc), request_id)
+                await send_error(send, exc.code, str(exc), request_id, locale=locale)
             except RedisError:
                 await send_error(send, "storage_unavailable", "Chat storage is temporarily unavailable.", request_id)
     except WebSocketDisconnect:

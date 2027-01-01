@@ -60,6 +60,12 @@ class DialogueTests(unittest.TestCase):
         self.assertEqual(resolve("Назви 3 найгірші з рейтингом не 0,5", []).question,
                          "Покажи 3 найгірших гексів з оцінкою не дорівнює 0,5")
 
+    def test_rank_reversal_keeps_education_threshold(self):
+        first = resolve("Покажи 3 найкращих гексів за освітою з оцінкою щонайменше 70", [])
+        history = [{"activeQuestion": first.question, "activeIntent": first.intent}]
+        changed = resolve("А тепер 2 найгірших", history)
+        self.assertEqual(changed.question, "Покажи 2 найгірших гексів за освітою з оцінкою щонайменше 70")
+
     def test_numeric_rank_threshold_survives_a_count_change(self):
         result = resolve("назви найгірші гекси з оцінкою більшою за 35", [])
         self.assertEqual((result.intent, result.question),

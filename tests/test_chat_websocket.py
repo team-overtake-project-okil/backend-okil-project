@@ -6,7 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import h3
+import httpx
 import pytest
+from pydantic import SecretStr
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -67,6 +69,38 @@ def accepted(ws, request_id="req_1"):
     assert ws.receive_json() == {"type": "answer.status", "requestId": request_id, "stage": "generating"}
 
 
+def test_detach_survives_reconnect_without_deleting_transcript(client):
+    http, reply, _ = client
+    with connect(http) as ws:
+        token = open_session(ws)["sessionToken"]
+        send(ws, "old", "Що тут поруч? 891e7689c8fffff")
+        accepted(ws, "old")
+        ws.receive_json()
+        ws.send_json({"type": "message.send", "requestId": "new", "clearLocation": True, "text": "Що поруч?"})
+        accepted(ws, "new")
+        assert ws.receive_json()["locationCleared"] is True
+        assert reply.await_args.args[1] == []
+    with connect(http) as ws:
+        assert len(open_session(ws, token)["history"]) == 2
+        send(ws, "later", "Покажи аптеки")
+        accepted(ws, "later")
+        ws.receive_json()
+        assert [t["requestId"] for t in reply.await_args.args[1]] == ["new"]
+
+
+def test_english_language_is_scoped_to_a_single_request(client, monkeypatch):
+    http, _, _ = client
+    monkeypatch.setattr(chat, "generate_reply", chat_service.generate_reply)
+    with connect(http) as ws:
+        open_session(ws)
+        ws.send_json({"type": "message.send", "requestId": "en", "language": "en", "text": "Select area"})
+        accepted(ws, "en")
+        assert "Add to chat" in ws.receive_json()["text"]
+        send(ws, "uk", "Обери гекс")
+        accepted(ws, "uk")
+        assert "Додати в чат" in ws.receive_json()["text"]
+
+
 def test_streamed_sentences_reconcile_with_saved_answer(client):
     http, reply, _ = client
     answer = "Перше речення. Друге речення!"
@@ -85,6 +119,152 @@ def test_streamed_sentences_reconcile_with_saved_answer(client):
         assert "".join(event["text"] for event in chunks) == answer
         assert ws.receive_json()["text"] == answer
         assert open_session(ws, ready["sessionToken"])["history"][0]["answer"] == answer
+
+
+def test_street_selection_then_contents_and_score_switch_to_the_same_verified_building(client, monkeypatch):
+    http, _, _ = client
+    first, second = "891e7689c8fffff", "891e768b38fffff"
+    street = "проспект Вʼячеслава Чорновола"
+    buildings = {
+        "вулиця шевченка, 418, Львів": (first, "вулиця Тараса Шевченка", "418"),
+        "Чорновола, 67ж, Львів": (second, street, "67-Ж"),
+        "проспект В'ячеслава Чорновола, 67ж, Львів": (second, street, "67-Ж"),
+    }
+    def geocode(request):
+        cell, name, number = buildings[request.url.params["text"]]
+        lat, lon = h3.cell_to_latlng(cell)
+        return httpx.Response(200, json={"results": [{
+            "result_type": "building", "city": "Львів", "street": name,
+            "housenumber": number, "lat": lat, "lon": lon,
+        }]})
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(execute=AsyncMock())
+
+    # Exercise the real parser, geocoder validation, routing, formatting and Redis history.
+    service = chat_service.ChatAIService(None, None, ai_assistant.answer_intent, session)
+    monkeypatch.setattr(chat, "generate_reply", chat_service.generate_reply)
+    monkeypatch.setattr(chat, "generate_next_prompt", chat_service.generate_next_prompt)
+    monkeypatch.setattr(chat_service, "_get_service", AsyncMock(return_value=service))
+    monkeypatch.setattr(hex_addresses.settings, "GEOAPIFY_API_KEY", SecretStr("test"))
+    monkeypatch.setattr(hex_addresses, "_wait_for_request_slot", AsyncMock())
+    client_class = httpx.AsyncClient
+    monkeypatch.setattr(hex_addresses.httpx, "AsyncClient", lambda **options: client_class(
+        transport=httpx.MockTransport(geocode), **options,
+    ))
+    scores = AsyncMock(side_effect=lambda db, cell, *args, **kw: {
+        "h3_id": cell, "overall_rating": 74 if cell == first else 86,
+    })
+    places = AsyncMock(return_value={
+        "h3_id": second, "objects": [{"type": "pharmacy", "category_name": "Здоров’я", "name": "Тестова аптека"}],
+        "total_returned": 1, "truncated": False,
+    })
+    monkeypatch.setattr(ai_assistant, "get_hex_information", scores)
+    monkeypatch.setattr(ai_assistant, "get_poi_information", places)
+    with connect(http) as ws:
+        token = open_session(ws)["sessionToken"]
+        header = ""
+        for request_id, question, cell, number, score in [
+            ("select", "вибери вулицю шевченка 418", first, "418", 74),
+            ("contents", "що є на вулиці Чорновола 67ж", second, "67-Ж", 86),
+            ("score", "Яка оцінка гекса з адресою проспект В'ячеслава Чорновола 67ж", second, "67-Ж", 86),
+        ]:
+            send(ws, request_id, header + question)
+            accepted(ws, request_id)
+            result = ws.receive_json()
+            assert result["type"] == "answer.completed"
+            assert result["addressSelection"]["id"] == cell
+            assert number in result["text"] and f"/?hex={cell}#map" in result["text"]
+            assert f"{score}/100" in result["text"] and "H3" not in result["text"]
+            if request_id == "contents":
+                assert "Тестова аптека" in result["text"] and first not in result["text"]
+            header = f"Ділянка Львова (H3: {cell}). Оцінка комфорту: {score}/100. Категорії: .\n\n"
+        history = open_session(ws, token)["history"]
+        assert [turn["activeIntent"] for turn in history] == ["select_address", "hex_overview", "hex_score"]
+        assert [turn["activeHexId"] for turn in history] == [first, second, second]
+    assert scores.await_count == 3
+    assert places.await_args.args[1] == second and places.await_args.kwargs["inside_cell"]
+
+
+def test_address_selection_replaces_the_attachment_and_survives_reconnect(client, monkeypatch):
+    http, _, _ = client
+    old, new = "891e7689c8fffff", "891e768b38fffff"
+    address = "вулиця Тараса Шевченка, 418"
+    lookup = AsyncMock(return_value=(new, address))
+    info = AsyncMock(return_value={"h3_id": new, "overall_rating": 83})
+    pois = AsyncMock(return_value={"h3_id": new, "objects": [], "total_returned": 0})
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(execute=AsyncMock())
+
+    service = chat_service.ChatAIService(None, object(), ai_assistant.answer_intent, session)
+    monkeypatch.setattr(chat, "generate_reply", chat_service.generate_reply)
+    monkeypatch.setattr(chat_service, "_get_service", AsyncMock(return_value=service))
+    monkeypatch.setattr(chat_service, "lookup_address_cell", lookup)
+    monkeypatch.setattr(ai_assistant, "get_hex_information", info)
+    monkeypatch.setattr(ai_assistant, "get_poi_information", pois)
+    question = f"Ділянка Львова (H3: {old}). Оцінка комфорту: 94/100. Категорії: .\n\nобери гекс Шевченка 418"
+    with connect(http) as ws:
+        token = open_session(ws)["sessionToken"]
+        send(ws, "select", question)
+        accepted(ws, "select")
+        result = ws.receive_json()
+        lookup.assert_awaited_once_with("Шевченка", "418")
+        assert info.await_args.args[1] == new
+        assert result["addressSelection"] == {"id": new, "address": address, "score": 83}
+        assert f"[{address}](/?hex={new}#map)" in result["text"] and old not in result["text"]
+
+    with connect(http) as ws:
+        assert open_session(ws, token)["history"][0]["activeHexId"] == new
+        send(ws, "select", question)
+        assert ws.receive_json()["type"] == "message.accepted"
+        assert ws.receive_json() == result
+        lookup.assert_awaited_once()
+        send(ws, "follow", "Покажи аптеки поруч")
+        accepted(ws, "follow")
+        assert address in ws.receive_json()["text"]
+        assert pois.await_args.args[1] == new
+
+
+def test_restored_location_prompt_accepts_an_address_and_links_the_original_answer(client, monkeypatch):
+    monkeypatch.setattr(ai_assistant, "get_hex_information", AsyncMock(return_value={"overall_rating": 74}))
+    http, reply, _ = client
+    cell = "891e7689dd7ffff"
+    address = "Стрийська вулиця, 115"
+
+    async def legacy_reply(question, history, *, state, on_part):
+        state.update(activeQuestion=question, activeIntent="poi")
+        return "Оберіть ділянку на карті або надішліть її H3 ID."
+
+    reply.side_effect = legacy_reply
+    with connect(http) as ws:
+        token = open_session(ws)["sessionToken"]
+        send(ws, "question", "Покажи аптеки поруч")
+        accepted(ws, "question")
+        assert ws.receive_json()["type"] == "answer.completed"
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(execute=AsyncMock())
+
+    service = chat_service.ChatAIService(None, object(), ai_assistant.answer_intent, session)
+    monkeypatch.setattr(chat, "generate_reply", chat_service.generate_reply)
+    monkeypatch.setattr(chat_service, "_get_service", AsyncMock(return_value=service))
+    monkeypatch.setattr(chat_service, "lookup_address_cell", AsyncMock(return_value=(cell, address)))
+    monkeypatch.setattr(ai_assistant, "get_poi_information", AsyncMock(return_value={
+        "h3_id": cell, "objects": [{"type": "pharmacy", "name": "Аптека поруч", "distance_m": 50}],
+    }))
+    with connect(http) as ws:
+        prompt = open_session(ws, token)["history"][0]["answer"]
+        assert "адресу" in prompt and "Додати в чат" in prompt and "H3" not in prompt
+        send(ws, "address", "Стрийська, 115")
+        accepted(ws, "address")
+        answer = ws.receive_json()["text"]
+        assert "Аптека поруч" in answer and f"[{address}](/?hex={cell}#map)" in answer
+        assert "H3" not in answer
+        assert open_session(ws, token)["history"][-1]["activeHexId"] == cell
 
 
 def test_ecology_criteria_answer_reaches_chat_without_ai_providers(client, monkeypatch):
@@ -504,7 +684,7 @@ def test_named_hex_followups_use_the_named_cell_and_compare_both_central_scores(
         send(ws, "brief", attached("дай коротку довідку по цьому гексі назви його міхновських", named_cell))
         accepted(ws, "brief")
         assert ws.receive_json()["type"] == "answer.completed"
-        assert sent_facts(complete) == localized_score(named_cell, 99)
+        assert sent_facts(complete) == {**localized_score(named_cell, 99), "knowledge_fragments": []}
 
     with connect(http) as ws:
         history = open_session(ws, token)["history"]
@@ -514,7 +694,7 @@ def test_named_hex_followups_use_the_named_cell_and_compare_both_central_scores(
         send(ws, "health", "розкажи що по здоров'ї в міхновських?")
         accepted(ws, "health")
         assert ws.receive_json()["type"] == "answer.completed"
-        assert sent_facts(complete) == localized_score(named_cell, 99)
+        assert sent_facts(complete) == {**localized_score(named_cell, 99), "knowledge_fragments": []}
 
         send(ws, "recall", "пригадай гекс міхновських")
         accepted(ws, "recall")
@@ -529,6 +709,7 @@ def test_named_hex_followups_use_the_named_cell_and_compare_both_central_scores(
         accepted(ws, "compare")
         assert ws.receive_json()["type"] == "answer.completed"
         assert sent_facts(complete) == {
+            "knowledge_fragments": [],
             "Поточна або перша ділянка": localized_score(current_cell, 97),
             "Попередня або друга ділянка": {**localized_score(named_cell, 99), "Назва в чаті": "міхновських"},
         }
@@ -942,3 +1123,33 @@ def test_other_socket_clear_during_next_prompt_cannot_restore_deleted_turn(clien
         http.portal.call(release.set)
         assert first.receive_json()["code"] == "session_expired"
         assert http.portal.call(store.redis.exists, store._key(token)) == 0
+
+
+@pytest.mark.parametrize(("question", "expected"), [
+    ("Чи є окрема категорія екології?", "Air quality"),
+    ("Де категорія кінотеатр?", "Cinemas"),
+    ("Де категорія танковий завод?", "eight categories"),
+    ("Який найкращий район у Львові?", "District rankings"),
+])
+def test_english_interface_localizes_direct_answers(client, monkeypatch, question, expected):
+    http, _, _ = client
+    monkeypatch.setattr(chat, "generate_reply", chat_service.generate_reply)
+    with connect(http) as ws:
+        open_session(ws)
+        ws.send_json({"type": "message.send", "requestId": "en", "language": "en", "text": question})
+        accepted(ws, "en")
+        assert expected in ws.receive_json()["text"]
+
+
+def test_english_validation_error_and_generation_error(client, monkeypatch):
+    http, _, _ = client
+    monkeypatch.setattr(chat, "generate_reply", AsyncMock(side_effect=chat_service.ChatReplyError(
+        "ai_rate_limited", "Вичерпано ліміт")))
+    with connect(http) as ws:
+        open_session(ws)
+        message = {"type": "message.send", "requestId": "en", "language": "en", "text": "Hello"}
+        ws.send_json({**message, "weights": {"study": 9}})
+        assert "0 to 5" in ws.receive_json()["message"]
+        ws.send_json(message)
+        accepted(ws, "en")
+        assert "temporary usage limit" in ws.receive_json()["message"]

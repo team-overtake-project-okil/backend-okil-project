@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_async_db
 from app.models import Point
+from app.park_names import park_name
 from app.schemas import PointResponse
 
 
@@ -39,4 +40,7 @@ async def get_point(
     if row is None:
         raise HTTPException(status_code=404, detail="Point not found")
 
-    return dict(row)
+    point = dict(row)
+    if point["type"] == "park" and point.get("name"):
+        point["name"] = park_name(point["name"])
+    return point

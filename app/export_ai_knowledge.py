@@ -18,8 +18,7 @@ def _sections(markdown: str) -> Iterator[str]:
     section = []
     for line in markdown.splitlines(keepends=True):
         if fence:
-            marker = line.strip()
-            if marker.startswith(fence) and not marker.strip(fence[0]):
+            if re.fullmatch(rf" {{0,3}}{fence[0]}{{{len(fence)},}}\s*", line):
                 fence = ""
         elif match := re.match(r" {0,3}(`{3,}|~{3,})", line):
             fence = match.group(1)

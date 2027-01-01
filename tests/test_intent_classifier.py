@@ -1,4 +1,5 @@
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -17,6 +18,17 @@ def intent_test_vectors():
         intent: [float(axis == index) for axis in range(EMBEDDING_DIMENSIONS)]
         for index, intent in enumerate(Intent)
     }
+
+
+def test_compound_query_batches_parts_preserving_abbreviations_and_order():
+    vectors = intent_test_vectors()
+    single = AsyncMock()
+    many = AsyncMock(return_value=[vectors[Intent.POI], vectors[Intent.HEX_SCORE]])
+    classifier = IntentClassifier(single, vectors, embed_many=many)
+    parsed = asyncio.run(classifier.parse_query("Аптеки на вул. Шевченка 418? Яка оцінка?"))
+    many.assert_awaited_once_with(("Аптеки на вул. Шевченка 418", "Яка оцінка"))
+    single.assert_not_awaited()
+    assert [p.match.intent for p in parsed.ordered_parts] == [Intent.POI, Intent.HEX_SCORE]
 
 
 def make_classifier(query_embedding, *, min_similarity=DEFAULT_MIN_SIMILARITY):

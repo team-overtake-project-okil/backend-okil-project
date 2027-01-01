@@ -110,10 +110,17 @@ def test_category_of_exactly_fifty_characters_is_accepted():
     assert record["category"] == "c" * 50
 
 
-def test_heading_like_line_inside_a_code_block_does_not_split_the_section():
-    body = f"{QUESTION}\n\n```markdown\n## Це приклад, а не секція\n```"
-    (record,) = parse(document(section(body=body)))
+@pytest.mark.parametrize("fence, other", [("````", "~~~~"), ("~~~~", "````")])
+@pytest.mark.parametrize("closing_indent, extra", [(0, 0), (3, 2)])
+def test_heading_like_line_inside_a_code_block_does_not_split_the_section(fence, other, closing_indent, extra):
+    closing = " " * closing_indent + fence + fence[0] * extra
+    body = (
+        f"{QUESTION}\n\n{fence}markdown\n{other}\n{fence[:-1]}\n    {fence}\n"
+        f"## Це приклад, а не секція\n{closing}\n"
+    )
+    record, following = parse(document(section(body=body), section(chunk_id="okil.second")))
     assert "## Це приклад, а не секція" in record["content"]
+    assert following["metadata"]["chunk_id"] == "okil.second"
 
 
 # --- invalid and empty documents fail with a clear error --------------------------

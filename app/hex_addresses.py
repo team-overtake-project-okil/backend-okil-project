@@ -9,10 +9,12 @@ from collections.abc import Iterable, Mapping
 import h3
 import httpx
 
+from app.chat_dialogue import NEED_CELL, house_number_key, localize
 from app.config import settings
 
 
 GEOCODING_URL = "https://api.geoapify.com/v1/geocode/reverse"
+ADDRESS_SEARCH_URL = "https://api.geoapify.com/v1/geocode/search"
 LOOKUP_BUDGET_SECONDS = 6.0
 REQUEST_TIMEOUT_SECONDS = 3.0
 REQUEST_INTERVAL_SECONDS = 0.25
@@ -20,13 +22,13 @@ CACHE_TTL_SECONDS = 3600
 CACHE_MAX_SIZE = 4096
 H3_TOKEN = r"(?<![0-9a-f])8[0-9a-f]{14}(?![0-9a-f])"
 ID_LABEL = (
-    r"(?:(?:\*\*|__|\x60)?\b(?:H3(?:[_ \t-]*ID)?|ID)(?:[ \t]*[:=])?"
-    r"(?:\*\*|__|\x60)?(?:[ \t]*[:=][ \t]*|[ \t]+))?"
+    r"(?:(?:\*{1,2}|__|\x60)?\b(?:H3(?:[_\s-]*ID)?|ID)\b(?:[ \t]*[:=])?"
+    r"(?:\*{1,2}|__|\x60)?\s*[:=–—-]?\s*)?"
 )
 HEX_MENTION = re.compile(
     rf"{ID_LABEL}\[[^\]\n]+\]\\?\(/\?hex=(?P<link>{H3_TOKEN})(?:#map)?\)"
     r"|\[[^\]\n]+\]\([^\s)\n]+\)|https?://[^\s<>]+"
-    rf"|\([ \t]*{ID_LABEL}\x60?(?P<parenthesized>{H3_TOKEN})\x60?[ \t]*\)"
+    rf"|\([ \t]*{ID_LABEL}(?:\*\*|\x60)?(?P<parenthesized>{H3_TOKEN})(?:\*\*|\x60)?[ \t]*\)"
     rf"|{ID_LABEL}\x60?(?P<bare>{H3_TOKEN})\x60?",
     re.IGNORECASE,
 )
@@ -42,7 +44,8 @@ _next_request_at = 0.0
 
 def hexagon_map_link(cell: str, address: str | None = None, name: str | None = None) -> str:
     label = " · ".join(part for part in (f"«{name}»" if name else None, address) if part)
-    return f"[{label or 'Показати ділянку в Околі'}](/?hex={cell}#map)"
+    label = label or localize("Показати ділянку в Околі", "Show area on the Okil map")
+    return f"[{label}](/?hex={cell}#map)"
 
 
 def _context_cells(value: object) -> Iterable[str]:
@@ -59,6 +62,7 @@ def _context_cells(value: object) -> Iterable[str]:
 
 async def link_hexagon_mentions(
     answer: str, facts: Mapping, *, primary_cells: Iterable[str] = (), names: Mapping[str, str] | None = None,
+    known_addresses: Mapping[str, str] | None = None,
 ) -> str:
     if not isinstance(answer, str) or not answer.strip():
         return answer
@@ -85,7 +89,10 @@ async def link_hexagon_mentions(
 
     cells = sorted(mentioned & allowed)
     targets = list(dict.fromkeys([*primary, *cells]))
-    addresses = await get_hex_addresses(targets) if targets else {}
+    addresses = dict(known_addresses or {})
+    missing_addresses = [cell for cell in targets if cell not in addresses]
+    if missing_addresses:
+        addresses.update(await get_hex_addresses(missing_addresses))
 
     def replace(match: re.Match[str]) -> str:
         cell = cell_for(match)
@@ -95,11 +102,17 @@ async def link_hexagon_mentions(
         return f"({link})" if match.lastgroup == "parenthesized" else link
 
     result = mentions.sub(replace, answer)
+    # A model may ask for an identifier even when the location is missing.
+    if re.search(r"\bH3[_ \t-]*ID\b", result, re.I):
+        sentences = re.split(r"(?<=[.!?])(?=\s)|(?=\n)", result)
+        result = "".join(s for s in sentences if not re.search(r"\bH3[_ \t-]*ID\b", s, re.I)).strip()
+        if not result:
+            return NEED_CELL
     if aliases:
         result = REPEATED_MAP_LINK.sub(r"\g<map_link>", result)
     missing = [hexagon_map_link(cell, addresses.get(cell), names.get(cell)) for cell in primary if cell not in mentioned]
     if missing:
-        result += "\n\nНа мапі Околу — " + " · ".join(missing)
+        result += localize("\n\nНа мапі Околу — ", "\n\nOn the Okil map — ") + " · ".join(missing)
     return result
 
 
@@ -112,10 +125,10 @@ def _address_in_cell(results: list, cell: str) -> str | None:
         if not isinstance(street, str) or not isinstance(house, str):
             continue
         street = " ".join(street.split())
-        house = "".join(house.split()).replace("–", "-")
+        house = re.sub(r"[‐‑–—]", "-", "".join(house.split()))
         if (
             not street or len(street) > 160 or re.search(r"[\[\]<>\x60*]", street)
-            or not re.fullmatch(r"\d+[^\W\d_]*(?:[-/]\d+[^\W\d_]*)?", house)
+            or not re.fullmatch(r"\d+[^\W\d_]*(?:[-/]\d+[^\W\d_]*)?", house_number_key(house))
         ):
             continue
         if not (
@@ -133,6 +146,59 @@ async def _wait_for_request_slot() -> None:
     while (remaining := _next_request_at - time.monotonic()) > 0:
         await asyncio.sleep(remaining)
     _next_request_at = time.monotonic() + REQUEST_INTERVAL_SECONDS
+
+
+def _street_terms(street: str) -> set[str]:
+    # Geoapify and the map can use different apostrophes or omit them.
+    clean = re.sub(r"['’ʼ\x60]", "", street.casefold())
+    return set(re.findall(r"\w+", clean))
+
+
+async def lookup_address_cell(street: str, house: str) -> tuple[str, str] | None:
+    """Accept a unique building in Lviv, never a street centroid or a nearby house."""
+    key = settings.GEOAPIFY_API_KEY.get_secret_value().strip()
+    if not key:
+        return None
+    street = re.sub(r"^вул\.?\s+", "вулиця ", street, flags=re.I)
+    street = re.sub(r"^(?:просп|пр)\.?\s+", "проспект ", street, flags=re.I)
+    street = re.sub(r"[’ʼ\x60]", "'", street)
+    house = house_number_key(house)
+    english = bool(re.search(r"[a-z]", street, re.I)) and not re.search(r"[а-яіїєґ]", street, re.I)
+    if english:
+        street = re.sub(r"\s+st\.?$", " Street", street, flags=re.I)
+    city = "Lviv" if english else "Львів"
+    try:
+        async with asyncio.timeout(LOOKUP_BUDGET_SECONDS):
+            await _wait_for_request_slot()
+            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS, follow_redirects=False) as client:
+                response = await client.get(ADDRESS_SEARCH_URL, params={
+                    "text": f"{street}, {house}, {city}", "filter": "countrycode:ua",
+                    "lang": "en" if english else "uk", "limit": 10, "format": "json", "apiKey": key,
+                })
+                if not response.is_success:
+                    return None
+                payload = response.json()
+    except (httpx.HTTPError, ValueError, TimeoutError):
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+        return None
+
+    terms = _street_terms(street)
+    matches = set()
+    for row in payload["results"]:
+        if not isinstance(row, dict) or row.get("result_type") != "building" or row.get("city") != city:
+            continue
+        if house_number_key(str(row.get("housenumber"))) != house:
+            continue
+        if not terms.issubset(_street_terms(str(row.get("street")))):
+            continue
+        lat, lon = row.get("lat"), row.get("lon")
+        if type(lat) not in (float, int) or type(lon) not in (float, int) or not (49 < lat < 50 and 23 < lon < 25):
+            continue
+        cell = h3.latlng_to_cell(lat, lon, 9)
+        if address := _address_in_cell([row], cell):
+            matches.add((cell, address))
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
 async def get_hex_addresses(cells: Iterable[str]) -> dict[str, str]:
